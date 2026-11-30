@@ -1,20 +1,23 @@
 --- a/main.js
 +++ b/main.js
-@@ -1,22 +1,38 @@
+@@ -1,6 +1,6 @@
  import { View, div, image, svg } from "gpui-kit";
- import { v_flex, h_flex, TextView, Editor, EditorState, Input, InputState } from "gpui-base";
--import { props, shared, spaces, panes, focused, run, readTextFile, writeTextFile, watchFolder, settings, nextCommand, exec, window } from "herdr";
-+import { props, shared, spaces, focused, run, readTextFile, watchFolder, settings, nextCommand, exec, window } from "herdr";
- import { target, dirname, basename, extension, kind, resolveLink, imageSize, normalize } from "./paths.js";
+ import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
+-import { props, shared, setShared, spaces, panes, terminals, focused, run, readTextFile, writeTextFile, watchFolder, checking, settings, nextCommand, exec, window } from "herdr";
++import { props, shared, setShared, spaces, panes, terminals, focused, run, readTextFile, watchFolder, checking, settings, nextCommand, exec, window } from "herdr";
+ import { target, dirname, basename, extension, kind, richText, resolveLink, imageSize, normalize } from "./paths.js";
  import { appearance, sourceStyle } from "./appearance.js";
- import { loadMedia, openFile } from "./media.js";
- import { stageMarkdown } from "./markdown.js";
--import { Tree } from "./tree.js";
+ import { loadMedia, mediaSignature, openFile } from "./media.js";
+@@ -11,10 +11,27 @@
+ import { structuredView } from "./structured-view.js";
+ import { literalMatches, sourceRange, typedLocation } from "./source-location.js";
+ import { Tree } from "./tree.js";
 +import { readDocumentText, writeDocumentText, UTF8 } from "./encoding.js";
  
  const TEXT_LIMIT = 400000;
+-const TRUNCATION_NOTICE = "\n\n… (file truncated)";
 -const LANGUAGE = { md: "markdown", ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
--
++const TRUNCATION_NOTICE = "\n\n…（文件已截断）";
 +// Names below come from the syntaxes embedded in Herdr (syntect's default set).
 +// Extensions it does not ship are left as-is and render as plain text.
 +const LANGUAGE = {
@@ -32,30 +35,19 @@
 +  if (MAKEFILE.has(basename(file).toLowerCase())) return "Makefile";
 +  return LANGUAGE[extension(file)] || extension(file);
 +}
-+
-+// files-plus owns the file tree; this panel only shows what it hands over: a file
-+// prop (a tab or split) or the shared target of the paired stack.
+ 
  function context() {
    const p = props() || {}, f = focused(), space = spaces().find(s => s.id === f?.space) || spaces().find(s => s.active);
--  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-   if (p.file !== undefined) return { mode: "pane", spaceId: space?.id || null, target: target(p) };
-   if (p.previewStack) return { mode: "paired", stack: p.previewStack, spaceId: space?.id || null, target: target(shared("preview-plus.target")?.[space?.id]) };
--  const on = f?.pane === null && f?.terminal ? (f.terminal.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine || null;
--  return { mode: "files", spaceId: space?.id || null, cwd: pane?.cwd || f?.cwd || space?.folder || null, on };
-+  return { mode: "none", spaceId: space?.id || null, target: null };
- }
- const contextKey = () => JSON.stringify(context());
- 
-@@ -26,7 +42,7 @@
+@@ -39,7 +56,7 @@
  };
  
  function button(id, label, colors, action, enabled = true, selected = false, icon = ICONS[id]) {
--  const title = { "←": "Back", "−": "Zoom out", "+": "Zoom in", "100%": "Actual size" }[label] || label;
-+  const title = { "←": "返回", "−": "缩小", "+": "放大", "100%": "原始大小" }[label] || label;
+-  const title = { "←": "Back", "−": "Zoom out", "+": "Zoom in", "100%": "Actual size", "↑": "Previous match", "↓": "Next match" }[label] || label;
++  const title = { "←": "返回", "−": "缩小", "+": "放大", "100%": "原始大小", "↑": "上一个匹配", "↓": "下一个匹配" }[label] || label;
    return div().id(id).h(icon ? 26 : 28).when(Boolean(icon), el => el.w(26)).when(!icon, el => el.px(8))
      .flex_none().flex().items_center().justify_center().rounded(6).text_size(12)
      .role("button").accessibility_label(title).disabled(!enabled).cursor_default()
-@@ -48,9 +64,9 @@
+@@ -61,9 +78,9 @@
      try {
        for (const draft of JSON.parse(localStorage.getItem("preview-plus.drafts") || "[]")) {
          if (typeof draft.file === "string" && typeof draft.base === "string" && typeof draft.text === "string")
@@ -64,35 +56,23 @@
        }
 -    } catch { this.draftError = "Saved drafts could not be read."; }
 +    } catch { this.draftError = "无法读取已保存的草稿。"; }
-     this.history = []; this.watchers = new Map(); this.watchedFiles = new Set();
-     this.viewport = { width: 400, height: 500 }; this.zoom = null; this.page = 1; this.total = 0;
-     this.pan = { x: 0, y: 0 };
-@@ -76,8 +92,6 @@
-         else if (command === "previous") this.turnPage(-1, cx);
-       }
+     this.history = []; this.watchers = new Map(); this.watchErrors = new Map(); this.watchedFiles = new Set();
+     this.handle = cx.focus_handle();
+     this.anchor = ""; this.contents = false; this.expanded = new Set([""]);
+@@ -74,9 +91,9 @@
+     this.zoomInput.on("change", (_event, cx) => { if (this.zoomEditing) { this.zoomDirty = true; cx.notify(); } });
+     this.zoomInput.on("submit", (_event, cx) => this.applyZoomInput(cx));
+     this.zoomInput.on("blur", (_event, cx) => { this.zoomEditing = false; this.applyZoomInput(cx); });
+-    this.goInput = InputState.new({ placeholder: "Line or line:column" });
++    this.goInput = InputState.new({ placeholder: "行号或 行:列" });
+     this.goInput.on("submit", (_event, cx) => this.goTo(cx));
+-    this.findInput = InputState.new({ placeholder: "Find literal text" });
++    this.findInput = InputState.new({ placeholder: "查找文本" });
+     this.findInput.on("change", (_event, cx) => {
+       if (this.navigation === "find" && this.sourceReady()) { this.updateFind(true); cx.notify(); }
      });
--    // Only remote directory listings need a bounded refresh timer; live app data does not.
--    cx.timer.every(10000, cx => { if (this.tree?.location.on && !this.selected) this.tree.refresh(cx); });
+@@ -157,9 +174,9 @@
    }
- 
-   sync(cx) {
-@@ -85,12 +99,8 @@
-     if (this.owner?.key === key) return;
-     this.owner = { ...next, key }; this.request = null; this.releaseEditor(); this.document = null;
-     this.history = []; this.selected = null; this.media = null; this.text = null; this.error = null; this.actionError = null;
--    this.watchTargets([], cx); this.tree = null;
--    if (next.mode === "files") {
--      const owner = this.owner;
--      this.tree = new Tree(next, () => !this.closed && this.owner === owner && contextKey() === owner.key);
--      this.tree.refresh(cx); this.tree.watch(cx);
--    } else if (next.target) this.show(next.target, cx, false, false);
-+    this.watchTargets([], cx);
-+    if (next.target) this.show(next.target, cx, false, false);
-   }
- 
-   current(request) {
-@@ -100,9 +110,9 @@
-   releaseEditor() { this.code?.release(); this.code = null; this.codeStyle = null; }
  
    updateEditor() {
 -    const style = sourceStyle(), ext = extension(this.selected.file);
@@ -102,8 +82,26 @@
 +    const code = this.code = EditorState.new({ language: languageFor(this.selected.file), readonly: !this.document, soft_wrap: this.wrap, value: this.text, ...style });
      code.on("change", (_event, cx) => this.editorChanged(code, cx));
      this.codeStyle = JSON.stringify(style);
+     if (this.navigation === "find") this.updateFind(false);
+@@ -188,7 +205,7 @@
+   togglePin(cx) {
+     if (!this.selected || this.owner.mode !== "paired") return;
+     if (!this.pinned()) this.pin();
+-    else if (this.dirty() || this.document?.saving) this.actionError = "Save or confirm discard before unpinning this draft.";
++    else if (this.dirty() || this.document?.saving) this.actionError = "请先保存或确认放弃草稿，再取消固定。";
+     else {
+       const incoming = shared("preview-plus.target") || {};
+       setShared("preview-plus.target", { ...incoming, [this.owner.spaceId]: { ...incoming[this.owner.spaceId], ...this.selected } });
+@@ -204,7 +221,7 @@
+     const machine = terminal?.includes("/") ? terminal.split("/")[0] : null;
+     if (!terminal || machine !== agent.on || !spaces().some(space => space.id === agent.space && space.machine === agent.on)
+       || !terminals().some(terminal => terminal.address === agent.active.terminal && terminal.state === "live")) {
+-      this.actionError = "The captured agent terminal is no longer available."; cx.notify(); return;
++      this.actionError = "捕获的 agent 终端已不可用。"; cx.notify(); return;
+     }
+     run("pane.focus", { terminal: agent.active.terminal });
    }
-@@ -118,11 +128,11 @@
+@@ -212,11 +229,11 @@
    persistDrafts() {
      try {
        const drafts = [...this.documents.values()].filter(doc => this.dirty(doc) || doc.saving)
@@ -117,7 +115,25 @@
    }
  
    setSource(source, cx) {
-@@ -160,9 +170,12 @@
+@@ -273,7 +290,7 @@
+     if (!position.opening && (focus?.space !== position.space || focus?.tab !== position.tab)) {
+       this.takePosition(); return;
+     }
+-    this.locationError = this.sourceReady() ? this.selectLocation(position.value) : "Source is unavailable for this file.";
++    this.locationError = this.sourceReady() ? this.selectLocation(position.value) : "此文件无法使用源码导航。";
+     this.takePosition();
+     cx.notify();
+   }
+@@ -348,7 +365,7 @@
+     this.markdownBlocks = staged.blocks; this.headings = staged.headings; this.imageWarning = staged.unavailable;
+     this.markdownLook = JSON.stringify(look);
+     if (this.anchor && !this.headings.some(h => h.slug === this.anchor)) {
+-      this.actionError = `Heading not found: #${this.anchor}`; this.anchor = "";
++      this.actionError = `未找到标题：#${this.anchor}`; this.anchor = "";
+     }
+     this.watchTargets(this.selected.on ? [] : [this.selected.file, ...staged.files], cx);
+   }
+@@ -384,9 +401,12 @@
      doc.saving = true; doc.saveError = null; this.confirmDiscard = false; this.persistDrafts(); cx.notify();
      cx.spawn(async cx => {
        try {
@@ -132,55 +148,49 @@
        finally {
          doc.saving = false; this.persistDrafts();
          if (!this.closed) cx.notify();
-@@ -186,7 +199,7 @@
-     const next = target(value);
+@@ -421,7 +441,7 @@
      if (!next) return;
-     if (remember && this.selected) this.history.push({ target: this.selected, source: this.source, zoom: this.zoom, page: this.page });
+     this.tree?.close();
+     if (remember && this.selected) this.remember();
 -    this.selected = next; this.source = false; this.zoom = null; this.page = 1; this.total = 0;
 +    this.selected = next; this.source = kind(next.file) === "markdown"; this.zoom = null; this.page = 1; this.total = 0;
+     this.navigation = null;
+     this.anchor = anchor; this.contents = false; this.expanded = new Set([""]);
      this.load(cx, notify);
-   }
- 
-@@ -206,24 +219,29 @@
-           this.media = media; this.page = media.page; this.total = media.pages;
+@@ -450,8 +470,11 @@
+           if (localCopy) this.watchTargets([localCopy], cx);
          } else {
            const draft = !selected.on && this.documents.get(selected.file);
 -          let value;
 -          try { value = await readTextFile(selected.file, { on: selected.on }); }
--          catch (error) { if (!draft || !this.dirty(draft)) throw error; value = null; }
-+          let read = null;
++          let value, encoding = UTF8;
 +          try {
-+            read = selected.on
-+              ? { text: await readTextFile(selected.file, { on: selected.on }), encoding: UTF8 }
-+              : await readDocumentText(selected.file);
++            if (selected.on) value = await readTextFile(selected.file, { on: selected.on });
++            else { const read = await readDocumentText(selected.file); value = read?.text ?? null; encoding = read?.encoding || UTF8; }
 +          }
-+          catch (error) { if (!draft || !this.dirty(draft)) throw error; read = null; }
-           if (!this.current(request)) return;
+           catch (error) { if (!draft || !this.dirty(draft)) throw error; value = null; }
+           if (!active()) return;
            if (draft && (this.dirty(draft) || draft.saving)) {
--            this.document = draft; draft.external = value !== draft.base;
-+            this.document = draft; draft.external = !read || read.text !== draft.base;
+@@ -459,15 +482,15 @@
              this.text = draft.text; this.truncated = false;
+             this.pin();
            } else {
 -            if (value === null) throw new Error("This file is no longer available.");
 -            if (value.includes("\0")) throw new Error("This binary file has no text preview.");
-+            if (read === null) throw new Error("此文件已不可用。");
-+            const value = read.text;
++            if (value === null) throw new Error("此文件已不可用。");
 +            if (value.includes("\0")) throw new Error("二进制文件没有文本预览。");
              this.truncated = value.length > TEXT_LIMIT;
--            this.text = this.truncated ? value.slice(0, TEXT_LIMIT) + "\n\n… (file truncated)" : value;
-+            this.text = this.truncated ? value.slice(0, TEXT_LIMIT) + "\n\n…（文件已截断）" : value;
+             if (this.truncated) {
+               const end = /[\uDC00-\uDFFF]/.test(value[TEXT_LIMIT]) ? TEXT_LIMIT - 1 : TEXT_LIMIT;
+               this.text = value.slice(0, end) + TRUNCATION_NOTICE;
+             } else this.text = value;
              if (!selected.on && !this.truncated) {
 -              this.document = { file: selected.file, base: value, text: value };
-+              this.document = { file: selected.file, base: value, text: value, encoding: read.encoding };
++              this.document = { file: selected.file, base: value, text: value, encoding };
                this.documents.set(selected.file, this.document);
              }
            }
--          if (type === "markdown") {
-+          if (type === "markdown" && !this.source) {
-             const staged = await stageMarkdown(this.text, selected);
-             if (!this.current(request)) return;
-             this.markdownBlocks = staged.blocks; this.imageWarning = staged.unavailable;
-@@ -250,7 +268,7 @@
+@@ -521,7 +544,7 @@
          const doc = this.document, request = this.request;
          cx.spawn(async cx => {
            try {
@@ -189,12 +199,10 @@
              if (!this.current(request) || this.document !== doc) return;
              if (!this.dirty(doc) && !doc.saving && disk !== doc.base) { this.load(cx); return; }
              doc.external = disk !== doc.base;
-@@ -268,7 +286,19 @@
-         return;
+@@ -540,6 +563,18 @@
        }
        if (this.loading) this.reloadPending = true; else this.load(cx);
--    } else this.tree?.refresh(cx);
-+    }
+     } else this.tree?.refresh(cx);
 +  }
 +
 +  // One save can emit several watch events; a GBK reload also spawns Python,
@@ -205,70 +213,82 @@
 +    cx.timer.after(500, cx => {
 +      if (this.reloadTimer !== token) return;
 +      this.reloadTimer = null;
-+      this.reload(cx);
++      if (!this.closed) this.reload(cx);
 +    });
    }
  
    watchTargets(files, cx) {
-@@ -295,7 +325,7 @@
+@@ -568,7 +603,7 @@
                  const canonical = pathKey(dirname(file) === dir ? `${physical}/${basename(file)}` : file), original = pathKey(file);
                  return original === value || canonical === value || canonical.startsWith(value + "/");
                });
 -            })) this.reload(cx);
 +            })) this.queueReload(cx);
-             pending = watchFolder(dir);
+             token.pending = watchFolder(dir);
            }
-         } catch { if (this.watchers.get(dir) === token) this.watchers.delete(dir); }
-@@ -318,10 +348,6 @@
-       this.selected = previous.target; this.source = previous.source; this.zoom = previous.zoom; this.page = previous.page; this.total = 0;
-       this.load(cx);
-     } else if (this.owner.mode === "paired") run("layout.select", { stack: this.owner.stack, child: "files-plus-tree" });
--    else if (this.owner.mode === "files") {
--      this.selected = null; this.request = null; this.releaseEditor(); this.document = null; this.media = null; this.error = null; this.actionError = null;
--      this.watchTargets([], cx); this.tree?.refresh(cx); cx.notify();
--    }
-   }
- 
-   fitScale() {
-@@ -422,48 +448,48 @@
+         } catch (error) {
+@@ -589,11 +624,11 @@
+       const link = resolveLink(this.selected.file, href);
+       if (link.url) cx.open_url(link.url);
+       else if (link.file && link.file !== this.selected.file) {
+-        if (this.pinned()) throw new Error("Unpin before following another file.");
++        if (this.pinned()) throw new Error("跟随其他文件前请先取消固定。");
+         this.show({ ...this.selected, file: link.file }, cx, true, true, link.anchor || "");
+       }
+       else if (link.anchor !== undefined && kind(this.selected.file) === "markdown") {
+-        if (link.anchor && !this.headings?.some(h => h.slug === link.anchor)) throw new Error(`Heading not found: #${link.anchor}`);
++        if (link.anchor && !this.headings?.some(h => h.slug === link.anchor)) throw new Error(`未找到标题：#${link.anchor}`);
+         if (this.anchor === link.anchor && !this.source) return;
+         this.remember(); this.anchor = link.anchor; this.source = false; this.actionError = null; cx.notify();
+       }
+@@ -731,78 +766,78 @@
        .on_key_down((event, cx) => this.keyDown(event, cx))
        .child(h_flex().id("preview-toolbar").h(42).flex_none().px(8).gap(2).items_center().border_b(0.5).border_color(colors.border)
          .when(Boolean(file) && panelFrame, el => el.child(button("preview-back", "←", colors, cx => this.back(cx))))
 -        .child(div().flex_1().min_w(0).px(4).font_semibold().truncate().when(Boolean(file), el => el.tooltip(file)).child(file ? basename(file) : "Files"))
+-        .when(Boolean(file) && this.owner.mode === "paired", el => el.child(button("preview-pin", this.pinned() ? "Unpin (F7)" : "Pin (F7)", colors, cx => this.togglePin(cx), true, this.pinned(), "lock")))
 +        .child(div().flex_1().min_w(0).px(4).font_semibold().truncate().when(Boolean(file), el => el.tooltip(file)).child(file ? basename(file) : "文件"))
-+        .when(Boolean(this.document?.encoding) && this.document.encoding !== UTF8, el => el
-+          .child(div().px(4).text_size(11).text_color(colors.dim).tooltip("文件编码").accessibility_label(`编码 ${this.document.encoding}`).child(this.document.encoding.toUpperCase())))
++        .when(Boolean(file) && this.owner.mode === "paired", el => el.child(button("preview-pin", this.pinned() ? "取消固定 (F7)" : "固定 (F7)", colors, cx => this.togglePin(cx), true, this.pinned(), "lock")))
          .when(this.dirty() || Boolean(this.document?.saving), el => el.child(div().id("preview-dirty").size(6).mr(4).flex_none().rounded_full().bg(colors.muted)
 -          .tooltip(this.document?.saving ? "Saving…" : "Unsaved changes").accessibility_label(this.document?.saving ? "Saving" : "Unsaved changes")))
-+          .tooltip(this.document?.saving ? "正在保存…" : "未保存的修改").accessibility_label(this.document?.saving ? "正在保存" : "未保存的修改")))
++          .tooltip(this.document?.saving ? "正在保存…" : "未保存的更改").accessibility_label(this.document?.saving ? "正在保存" : "未保存的更改")))
          .when(Boolean(this.code) && !this.document, el => el.child(div().size(16).flex_none().flex().items_center().justify_center().text_color(colors.dim)
 -          .tooltip(this.selected.on ? "Remote file is read-only" : "Truncated file is read-only").accessibility_label("Read-only")
-+          .tooltip(this.selected.on ? "远程文件只读" : "截断的文件只读").accessibility_label("只读")
++          .tooltip(this.selected.on ? "远程文件为只读" : "截断的文件为只读").accessibility_label("只读")
            .child(svg("mods/preview-plus/icons/lock.svg").size(12))))
-         .when(type === "markdown", el => el
+         .when(type === "markdown" && !this.source && Boolean(this.headings?.length), el => el
+-          .child(button("preview-contents", "Contents", colors, cx => { this.contents = !this.contents; cx.notify(); }, true, this.contents)))
++          .child(button("preview-contents", "目录", colors, cx => { this.contents = !this.contents; cx.notify(); }, true, this.contents)))
+         .when(richText(type), el => el
 -          .child(button("preview-mode", this.source ? "Preview" : "Source", colors, cx => this.setSource(!this.source, cx), Boolean(this.code), false, this.source ? "preview" : "code")))
 +          .child(button("preview-mode", this.source ? "预览" : "源码", colors, cx => this.setSource(!this.source, cx), Boolean(this.code), false, this.source ? "preview" : "code")))
          .when(Boolean(file) && !media, el => el
--          .child(button("preview-wrap", "Wrap lines", colors, cx => this.toggleWrap(cx), Boolean(this.code) && (type !== "markdown" || this.source), this.wrap)))
-+          .child(button("preview-wrap", "自动换行", colors, cx => this.toggleWrap(cx), Boolean(this.code) && (type !== "markdown" || this.source), this.wrap)))
+-          .child(button("preview-wrap", "Wrap lines", colors, cx => this.toggleWrap(cx), Boolean(this.code) && (!richText(type) || this.source), this.wrap)))
++          .child(button("preview-wrap", "自动换行", colors, cx => this.toggleWrap(cx), Boolean(this.code) && (!richText(type) || this.source), this.wrap)))
          .when(Boolean(this.document), el => el
 -          .when(this.dirty(), el => el.child(button("preview-discard", this.confirmDiscard ? "Confirm discard" : "Discard changes", colors, cx => this.discard(cx), !this.document.saving, this.confirmDiscard, this.confirmDiscard ? "check" : "undo")))
 -          .when(Boolean(this.confirmDiscard), el => el.child(button("preview-cancel-discard", "Cancel discard", colors, cx => { this.confirmDiscard = false; cx.notify(); })))
 -          .child(button("preview-save", this.document.saving ? "Saving…" : `Save (${window()?.platform === "macos" ? "⌘S" : "Ctrl+S"})`, colors, cx => this.save(cx), this.dirty() && !this.document.saving)))
 -        .when(Boolean(file), el => el.child(button("preview-open", "Open", colors, cx => this.open(cx), !this.selected.on)))
 -        .when(!file, el => el.child(button("preview-refresh", "Refresh", colors, cx => this.reload(cx), Boolean(this.tree) && !this.tree.loading))))
--      .when(Boolean(file || this.owner.cwd), el => el.child(div().h(28).flex_none().px(16).flex().items_center().text_size(12).text_color(colors.muted).truncate().child(file ? dirname(file) : this.owner.cwd)))
--      .when(Boolean(this.document?.external), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child("File changed on disk. Your draft is retained; saving checks for conflicts.")))
 +          .when(this.dirty(), el => el.child(button("preview-discard", this.confirmDiscard ? "确认放弃" : "放弃修改", colors, cx => this.discard(cx), !this.document.saving, this.confirmDiscard, this.confirmDiscard ? "check" : "undo")))
 +          .when(Boolean(this.confirmDiscard), el => el.child(button("preview-cancel-discard", "取消放弃", colors, cx => { this.confirmDiscard = false; cx.notify(); })))
-+          .child(button("preview-save", this.document.saving ? "正在保存…" : `保存 (${window()?.platform === "macos" ? "⌘S" : "Ctrl+S"})`, colors, cx => this.save(cx), this.dirty() && !this.document.saving)))
-+        .when(Boolean(file), el => el.child(button("preview-open", "打开", colors, cx => this.open(cx), !this.selected.on))))
-+      .when(Boolean(file), el => el.child(div().h(28).flex_none().px(16).flex().items_center().text_size(12).text_color(colors.muted).truncate().child(dirname(file))))
-+      .when(Boolean(this.document?.external), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child("文件已在磁盘上变化。草稿已保留，保存时会检查冲突。")))
++          .child(button("preview-save", this.document.saving ? "正在保存…" : `保存（${window()?.platform === "macos" ? "⌘S" : "Ctrl+S"}）`, colors, cx => this.save(cx), this.dirty() && !this.document.saving)))
++        .when(Boolean(file), el => el.child(button("preview-open", "打开", colors, cx => this.open(cx), !this.selected.on)))
++        .when(!file, el => el.child(button("preview-refresh", "刷新", colors, cx => this.reload(cx), Boolean(this.tree) && !this.tree.loading))))
+       .when(Boolean(file || this.owner.cwd), el => el.child(div().h(28).flex_none().px(16).flex().items_center().text_size(12).text_color(colors.muted).truncate().child(file ? dirname(file) : this.owner.cwd)))
+       .when(Boolean(this.sourceReady()), el => el.child(this.sourceNavigation(colors)))
+       .when(Boolean(this.locationError), el => el.child(div().id("preview-location-error").px(16).py(6).text_size(12).text_color(colors.ansi1).child(this.locationError)))
+       .when(Boolean(localCopyPath(this.selected, this.owner.localSyncRoots)), el => el.child(div().id("preview-local-copy")
+         .flex_none().px(16).py(8).text_size(12).text_color(colors.muted)
+-        .child(`Local copy · Remote machine: ${this.selected.on}. Contents may differ. Sync status is unverified.`)))
+-      .when(Boolean(this.document?.external), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child("File changed on disk. Your draft is retained; saving checks for conflicts.")))
++        .child(`本地副本 · 远程机器：${this.selected.on}。内容可能不同，同步状态未经验证。`)))
++      .when(Boolean(this.document?.external), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child("磁盘上的文件已更改。草稿已保留；保存时会检查冲突。")))
        .when(Boolean(this.document?.saveError || this.draftError), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.ansi1).child(this.document?.saveError || this.draftError)))
        .when(media, el => el.child(h_flex().flex_none().min_h(36).px(8).gap(2).flex_wrap().items_center().border_b_1().border_color(colors.border)
 -        .child(button("preview-fit", "Fit", colors, cx => this.setZoom(null, cx), Boolean(this.media), this.zoom === null))
-+        .child(button("preview-fit", "适应窗口", colors, cx => this.setZoom(null, cx), Boolean(this.media), this.zoom === null))
++        .child(button("preview-fit", "适应", colors, cx => this.setZoom(null, cx), Boolean(this.media), this.zoom === null))
          .child(button("preview-zoom-out", "−", colors, cx => this.setZoom((this.zoom ?? this.fitScale()) / 1.25, cx), Boolean(this.media) && (this.zoom ?? this.fitScale()) > 0.05))
          .child(h_flex().w(76).h(28).flex_none().items_center().justify_center()
            .border(0.5).border_color(colors.border).rounded(6).text_color(colors.foreground)
@@ -285,12 +305,42 @@
 -          .child(button("preview-next", "Next", colors, cx => this.turnPage(1, cx), !this.loading && this.page < this.total)))))
 +          .child(button("preview-next", "下一页", colors, cx => this.turnPage(1, cx), !this.loading && this.page < this.total)))))
        .when(Boolean(this.actionError), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.ansi1).child(this.actionError)))
+-      .when(Boolean(this.watchError), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child(`Live refresh unavailable: ${this.watchError}. Periodic refresh remains active.`)))
 -      .when(Boolean(this.imageWarning && !this.source), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child(this.selected?.on ? "Inline images are only available for local files." : "Some inline images could not be loaded.")))
--      .when(!file && Boolean(this.tree), el => el.child(this.tree.render(colors, (value, cx) => this.show(value, cx))))
--      .when(!file && !this.tree, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child(this.owner.mode === "pane" ? "Pass an absolute file path to Preview Plus." : "Select a file in Files Plus.")))
++      .when(Boolean(this.watchError), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child(`实时刷新不可用：${this.watchError}。仍会定期刷新。`)))
 +      .when(Boolean(this.imageWarning && !this.source), el => el.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child(this.selected?.on ? "仅本地文件可内嵌图片。" : "部分内嵌图片无法加载。")))
-+      .when(!file, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child(this.owner.mode === "pane" ? "请传入绝对文件路径。" : "请在 Files Plus 中选择文件。")))
+       .when(!file && Boolean(this.tree), el => el.child(this.tree.render(colors, (value, cx) => this.show(value, cx))))
+-      .when(!file && !this.tree, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child(this.owner.mode === "pane" ? "Pass an absolute file path to Preview Plus." : "Select a file in Files Plus.")))
++      .when(!file && !this.tree, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child(this.owner.mode === "pane" ? "请向 Preview Plus 传入绝对文件路径。" : "请在 Files Plus 中选择文件。")))
        .when(Boolean(file), el => el.child(this.body(type, colors)));
+   }
+ 
+   sourceNavigation(colors) {
+     const mode = this.navigation, find = mode === "find", result = this.findResult;
+     const count = find ? result.ranges.length : 0, total = count + (find && result.limited ? "+" : "");
+-    const status = count ? (result.active < 0 ? `${total} matches` : `${result.active + 1} / ${total}`) : "0 matches";
++    const status = count ? (result.active < 0 ? `${total} 个匹配` : `${result.active + 1} / ${total}`) : "0 个匹配";
+     return v_flex().flex_none().px(8).border_b_1().border_color(colors.border)
+       .child(h_flex().gap(2).items_center()
+-        .child(button("preview-go-to", "Go to line", colors, cx => this.toggleNavigation("go", cx), true, mode === "go"))
+-        .child(button("preview-find", "Find in Source", colors, cx => this.toggleNavigation("find", cx), true, find))
+-        .when(this.truncated, el => el.child(div().px(6).text_size(12).text_color(colors.muted).child("Partial source"))))
++        .child(button("preview-go-to", "转到行", colors, cx => this.toggleNavigation("go", cx), true, mode === "go"))
++        .child(button("preview-find", "在源码中查找", colors, cx => this.toggleNavigation("find", cx), true, find))
++        .when(this.truncated, el => el.child(div().px(6).text_size(12).text_color(colors.muted).child("部分源码"))))
+       .when(Boolean(mode), el => el.child(h_flex().gap(4).pb(6).items_center().flex_wrap()
+         .child(Input.new(find ? this.findInput : this.goInput).id("preview-navigation-input").flex_1().min_w(130).h(28).px(6)
+-          .border(0.5).border_color(colors.input).rounded(6).accessibility_label(find ? "Find literal text" : "Line or line:column"))
++          .border(0.5).border_color(colors.input).rounded(6).accessibility_label(find ? "查找文本" : "行号或 行:列"))
+         .when(find, el => el
+           .child(button("preview-find-previous", "↑", colors, cx => this.stepFind(-1, cx), count > 0))
+           .child(button("preview-find-next", "↓", colors, cx => this.stepFind(1, cx), count > 0))
+           .child(div().id("preview-find-count").flex_none().px(4).text_size(12).text_color(colors.muted)
+             .accessibility_label(status).child(status)))
+-        .when(!find, el => el.child(button("preview-go-submit", "Go", colors, cx => this.goTo(cx))))
+-        .child(button("preview-navigation-close", "Close", colors, cx => this.closeNavigation(cx), true, false, "close"))));
++        .when(!find, el => el.child(button("preview-go-submit", "转到", colors, cx => this.goTo(cx))))
++        .child(button("preview-navigation-close", "关闭", colors, cx => this.closeNavigation(cx), true, false, "close"))));
    }
  
    body(type, colors) {
@@ -299,30 +349,91 @@
      if (this.media) {
        const size = this.mediaSize();
        const x = (this.viewport.width - size.width) / 2 + this.pan.x;
-@@ -498,7 +524,7 @@
+@@ -830,7 +865,7 @@
    }
  
    async close() {
--    this.closed = true; this.request = null; this.watchers.clear(); this.releaseEditor(); this.zoomInput.release();
-+    this.closed = true; this.request = null; this.watchers.clear(); this.reloadTimer = null; this.releaseEditor(); this.zoomInput.release();
+-    this.closed = true; this.request = null; this.watchTargets([], null); this.tree?.close(); this.releaseEditor(); this.zoomInput.release();
++    this.closed = true; this.request = null; this.watchTargets([], null); this.tree?.close(); this.reloadTimer = null; this.releaseEditor(); this.zoomInput.release();
+     this.goInput.release(); this.findInput.release();
      this.persistDrafts(); await localStorage.flush();
    }
- }
+--- a/markdown-structure.js
++++ b/markdown-structure.js
+@@ -46,7 +46,7 @@
+     let suffix = counts.get(base) || 0, slug = suffix ? `${base}-${suffix}` : base;
+     while (used.has(slug)) slug = `${base}-${++suffix}`;
+     counts.set(base, suffix + 1);
+-    used.add(slug); headings.push({ title: title || "Untitled", level, slug, start });
++    used.add(slug); headings.push({ title: title || "无标题", level, slug, start });
+   };
+   for (const line of lines) {
+     const value = line.replace(/\r?\n$/, ""), marker = FENCE.exec(value), atx = ATX.exec(value);
+--- a/markdown-view.js
++++ b/markdown-view.js
+@@ -15,7 +15,7 @@
+       .child(Scrollbar.vertical(id).absolute().right(0).top(0).bottom(0)));
+   }
+   if (panel.anchor) body.child(div().id("preview-whole-document").h(28).px(16).flex_none().flex().items_center().text_size(12)
+-    .border_b(0.5).border_color(colors.border).text_color(colors.muted).cursor_default().role("button").accessibility_label("Show whole document")
++    .border_b(0.5).border_color(colors.border).text_color(colors.muted).cursor_default().role("button").accessibility_label("显示整个文档")
+     .hover(s => s.bg(colors.hover).text_color(colors.foreground))
+     .on_click((_event, cx) => { cx.stop_propagation(); panel.follow("#", cx); }).child("↑ Whole document"));
+   return body.child(v_flex().id(`preview-markdown-${panel.selected.file}-${panel.anchor || "top"}`).flex_1().min_h(0).min_w(0).overflow_y_scrollbar().p(16).gap(12)
+@@ -24,7 +24,7 @@
+       const index = start + offset;
+       if (block.diagram) {
+         if (block.error) return v_flex().gap(6).flex_none().text_size(12)
+-          .child(div().text_color(colors.ansi1).child(`Mermaid: ${block.error}`))
++          .child(div().text_color(colors.ansi1).child(`Mermaid：${block.error}`))
+           .child(TextView.markdown(`preview-diagram-source-${index}`, block.text).selectable(true).scrollable(false).w_full());
+         // The native scrollbar wrapper otherwise defaults to the full available height.
+         return div().id(`preview-diagram-${index}`).w_full().h(block.media.height).flex_none().overflow_x_scrollbar()
 --- a/media.js
 +++ b/media.js
-@@ -8,7 +8,7 @@
-   var source = args[0], cache = args[1], pageNumber = Number(args[2]), pdf = args[3] === 'pdf';
-   var fm = $.NSFileManager.defaultManager;
-   var attrs = fm.attributesOfItemAtPathError($(source), null);
--  if (!attrs) throw new Error('This file is no longer available or cannot be read.');
-+  if (!attrs) throw new Error('此文件已不可用或无法读取。');
-   var signature = source + ':' + ObjC.unwrap(attrs.objectForKey($.NSFileModificationDate).timeIntervalSince1970) + ':' + ObjC.unwrap(attrs.objectForKey($.NSFileSize));
-   var hash1 = 2166136261, hash2 = 5381;
-   for (var i = 0; i < signature.length; i++) { hash1 = Math.imul(hash1 ^ signature.charCodeAt(i), 16777619); hash2 = Math.imul(hash2, 33) ^ signature.charCodeAt(i); }
-@@ -17,9 +17,9 @@
+@@ -13,9 +13,9 @@
+   // Packed result: length, device, vnode type, two 64-bit timespecs, file ID, data length.
+   var attrs = $.NSMutableData.dataWithLength(60);
+   if ($.fgetattrlist(fd, fields.mutableBytes, attrs.mutableBytes, 60, 0) !== 0)
+-    throw new Error('Cannot read metadata for the local copy.');
++    throw new Error('无法读取本地副本的元数据。');
+   var bytes = attrs.mutableBytes;
+-  if (bytes[8] !== 1 || bytes[0] !== 60) throw new Error('The local copy must be a regular file.');
++  if (bytes[8] !== 1 || bytes[0] !== 60) throw new Error('本地副本必须是普通文件。');
+   return 'local-copy:' + source + ':' + ObjC.unwrap(attrs.base64EncodedStringWithOptions(0));
+ }
+ 
+@@ -24,14 +24,14 @@
+   ObjC.bindFunction('close', ['int', ['int']]);
+   // O_NOFOLLOW_ANY rejects links in every component. O_NONBLOCK avoids waiting on a FIFO.
+   var fd = $.open(source, 0x20000000 | 0x00000004);
+-  if (fd < 0) throw new Error('This local copy is missing, unreadable, or uses a symbolic link.');
++  if (fd < 0) throw new Error('本地副本缺失、不可读或是符号链接。');
+   try {
+     var signature = localCopySignature(fd, source);
+     if (metadataOnly) return { signature: signature };
+     var handle = $.NSFileHandle.alloc.initWithFileDescriptorCloseOnDealloc(fd, false);
+     var data = handle.readDataToEndOfFileAndReturnError(null);
+-    if (data.isNil()) throw new Error('Cannot read the local copy.');
+-    if (signature !== localCopySignature(fd, source)) throw new Error('The local copy changed during the read.');
++    if (data.isNil()) throw new Error('无法读取本地副本。');
++    if (signature !== localCopySignature(fd, source)) throw new Error('读取过程中本地副本发生了变化。');
+     return { signature: signature, data: data };
+   } finally { $.close(fd); }
+ }`;
+@@ -50,7 +50,7 @@
+     signature = input.signature;
+   } else {
+     var attrs = fm.attributesOfItemAtPathError($(source), null);
+-    if (!attrs) throw new Error('This file is no longer available or cannot be read.');
++    if (!attrs) throw new Error('此文件已不可用或无法读取。');
+     signature = source + ':' + ObjC.unwrap(attrs.objectForKey($.NSFileModificationDate).timeIntervalSince1970) + ':' + ObjC.unwrap(attrs.objectForKey($.NSFileSize));
+   }
+   if (metadataOnly) return signature;
+@@ -62,9 +62,9 @@
    if (pdf) {
      ObjC.import('PDFKit');
-     var document = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath($(source)));
+     var document = localCopy ? $.PDFDocument.alloc.initWithData(input.data) : $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath($(source)));
 -    if (!document || document.isLocked) throw new Error('This PDF is locked or cannot be read.');
 +    if (!document || document.isLocked) throw new Error('此 PDF 已锁定或无法读取。');
      pages = Number(document.pageCount);
@@ -331,10 +442,10 @@
      pageNumber = Math.max(1, Math.min(pages, pageNumber));
      var page = document.pageAtIndex(pageNumber - 1), bounds = page.boundsForBox(0);
      width = bounds.size.width; height = bounds.size.height;
-@@ -37,21 +37,21 @@
+@@ -83,28 +83,28 @@
      height = h ? Number(h[1]) : box ? Number(box[4]) : 150;
    } else {
-     var picture = $.NSImage.alloc.initWithContentsOfFile($(source));
+     var picture = localCopy ? $.NSImage.alloc.initWithData(input.data) : $.NSImage.alloc.initWithContentsOfFile($(source));
 -    if (!picture) throw new Error('This image cannot be decoded.');
 +    if (!picture) throw new Error('无法解码此图片。');
      var representations = picture.representations, first = representations.objectAtIndex(0);
@@ -345,10 +456,11 @@
 -  if (!fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(cache), true, $(), null)) throw new Error('Cannot create the preview cache.');
 +  if (!(width > 0 && height > 0)) throw new Error('此文件的图片尺寸无效。');
 +  if (!fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(cache), true, $(), null)) throw new Error('无法创建预览缓存。');
-   var name = stamp + (pdf ? '-page-' + pageNumber : '') + '.' + ext, destination = cache + '/' + name;
+   var name = (localCopy ? 'local-copy-' : '') + stamp + (pdf ? '-page-' + pageNumber : '') + '.' + ext, destination = cache + '/' + name;
    if (!fm.fileExistsAtPath($(destination))) {
      var temporary = destination + '.' + ObjC.unwrap($.NSUUID.UUID.UUIDString);
-     var written = pdf ? data.writeToFileAtomically($(temporary), true) : fm.copyItemAtPathToPathError($(source), $(temporary), null);
+     var bytes = pdf ? data : input && input.data;
+     var written = bytes ? bytes.writeToFileAtomically($(temporary), true) : fm.copyItemAtPathToPathError($(source), $(temporary), null);
 -    if (!written) throw new Error('Cannot write the preview cache.');
 +    if (!written) throw new Error('无法写入预览缓存。');
      if (!fm.moveItemAtPathToPathError($(temporary), $(destination), null)) {
@@ -357,49 +469,108 @@
 +      if (!fm.fileExistsAtPath($(destination))) throw new Error('无法完成预览缓存。');
      }
    }
+   if (localCopy) {
+     var cached = fm.attributesOfItemAtPathError($(destination), null);
+     if (cached.isNil() || ObjC.unwrap(cached.objectForKey($.NSFileType)) !== ObjC.unwrap($.NSFileTypeRegular))
+-      throw new Error('The preview cache entry must be a regular file.');
++      throw new Error('预览缓存项必须是普通文件。');
+   }
    return JSON.stringify({ path: 'mods/preview-plus/.cache/' + name, width: width, height: height, pages: pages, page: pageNumber, signature: signature });
-@@ -86,9 +86,9 @@
-         size = int.from_bytes(data[i:i+2], 'big')
-         if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-             height, width = struct.unpack('>HH', data[i+3:i+7]); break
--        if size < 2: raise ValueError('Invalid JPEG')
-+        if size < 2: raise ValueError('无效的 JPEG')
-         i += size
--    else: raise ValueError('Cannot read JPEG dimensions')
-+    else: raise ValueError('无法读取 JPEG 尺寸')
- elif data[:4] == b'RIFF' and data[8:12] == b'WEBP':
-     if data[12:16] == b'VP8X':
-         width, height = 1 + int.from_bytes(data[24:27], 'little'), 1 + int.from_bytes(data[27:30], 'little')
-@@ -96,8 +96,8 @@
-         bits = int.from_bytes(data[21:25], 'little'); width, height = (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1
-     else:
-         width, height = struct.unpack('<HH', data[26:30]); width &= 0x3fff; height &= 0x3fff
--else: raise ValueError('This image format cannot be decoded')
--if width <= 0 or height <= 0: raise ValueError('Invalid image dimensions')
-+else: raise ValueError('无法解码此图片格式')
-+if width <= 0 or height <= 0: raise ValueError('无效的图片尺寸')
- os.makedirs(cache, exist_ok=True)
- name = hashlib.sha256(signature.encode()).hexdigest() + '.' + ext
- destination = os.path.join(cache, name)
-@@ -113,23 +113,24 @@
+ }`;
+@@ -120,7 +120,7 @@
+ 
+ def open_local_copy():
+     if os.open not in os.supports_dir_fd or not hasattr(os, 'O_NOFOLLOW'):
+-        raise ValueError('Local copies require descriptor-relative file access.')
++        raise ValueError('本地副本需要基于目录描述符的文件访问。')
+     # Open each component relative to an already-open directory, rejecting all symlinks.
+     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+     parts = source[1:].split('/')
+@@ -132,12 +132,12 @@
+             directory = child
+         fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+     except OSError:
+-        raise ValueError('This local copy is missing, unreadable, or uses a symbolic link.') from None
++        raise ValueError('本地副本缺失、不可读或是符号链接。') from None
+     finally:
+         os.close(directory)
+     try:
+         if not stat.S_ISREG(os.fstat(fd).st_mode):
+-            raise ValueError('The local copy must be a regular file.')
++            raise ValueError('本地副本必须是普通文件。')
+         return fd
+     except BaseException:
+         os.close(fd)
+@@ -174,9 +174,9 @@
+             size = int.from_bytes(data[i:i+2], 'big')
+             if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                 height, width = struct.unpack('>HH', data[i+3:i+7]); break
+-            if size < 2: raise ValueError('Invalid JPEG')
++            if size < 2: raise ValueError('无效的 JPEG')
+             i += size
+-        else: raise ValueError('Cannot read JPEG dimensions')
++        else: raise ValueError('无法读取 JPEG 尺寸')
+     elif data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+         if data[12:16] == b'VP8X':
+             width, height = 1 + int.from_bytes(data[24:27], 'little'), 1 + int.from_bytes(data[27:30], 'little')
+@@ -184,8 +184,8 @@
+             bits = int.from_bytes(data[21:25], 'little'); width, height = (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1
+         else:
+             width, height = struct.unpack('<HH', data[26:30]); width &= 0x3fff; height &= 0x3fff
+-    else: raise ValueError('This image format cannot be decoded')
+-    if width <= 0 or height <= 0: raise ValueError('Invalid image dimensions')
++    else: raise ValueError('无法解码此图片格式')
++    if width <= 0 or height <= 0: raise ValueError('无效的图片尺寸')
+     return width, height
+ 
+ ext = source.rsplit('.', 1)[-1].lower()
+@@ -205,37 +205,37 @@
+                 handle.seek(0)
+                 shutil.copyfileobj(handle, output)
+             if local_copy and signature != signature_of(os.fstat(handle.fileno())):
+-                raise ValueError('The local copy changed during the read.')
++                raise ValueError('读取过程中本地副本发生了变化。')
+             os.replace(temporary, destination)
+         finally:
+             if os.path.exists(temporary): os.unlink(temporary)
+     elif local_copy and signature != signature_of(os.fstat(handle.fileno())):
+-        raise ValueError('The local copy changed during the read.')
++        raise ValueError('读取过程中本地副本发生了变化。')
+     if local_copy and not stat.S_ISREG(os.lstat(destination).st_mode):
+-        raise ValueError('The preview cache entry must be a regular file.')
++        raise ValueError('预览缓存项必须是普通文件。')
+ print(json.dumps(dict(path='mods/preview-plus/.cache/' + name, width=width, height=height, pages=1, page=1, signature=signature)))
  `;
  
- export async function loadMedia(target, page = 1, type = "image") {
--  if (target.on) throw new Error("Image and PDF previews are only available for local files.");
-+  if (target.on) throw new Error("仅本地文件可预览图片和 PDF。");
+ async function mediaHelper(target, roots, page, type) {
+   const localCopy = localCopyPath(target, roots);
+-  if (target.on && !localCopy) throw new Error("Image and PDF previews are only available for local files. To preview a local copy, configure localSyncRoots in Preview Plus.");
++  if (target.on && !localCopy) throw new Error("图片和 PDF 预览仅支持本地文件。要预览本地副本，请在 Preview Plus 中配置 localSyncRoots。");
    const platform = window()?.platform;
--  if (type === "pdf" && platform !== "macos") throw new Error("PDF previews require macOS and PDFKit. Use Open to view this file.");
-+  if (type === "pdf" && platform !== "macos") throw new Error("PDF 预览需要 macOS 与 PDFKit。请用“打开”查看此文件。");
+   if (localCopy && (platform === "windows" || !localCopy.startsWith("/") || localCopy.startsWith("//")))
+-    throw new Error("Local copy unavailable: sync roots require a POSIX path on macOS or Linux.");
++    throw new Error("本地副本不可用：同步根目录需要 macOS 或 Linux 上的 POSIX 路径。");
+   if (platform !== "macos" && (type === "pdf" || (localCopy && kind(localCopy) === "pdf")))
+-    throw new Error("PDF previews require macOS and PDFKit." + (target.on ? "" : " Use Open to view this file."));
++    throw new Error("PDF 预览需要 macOS 与 PDFKit。" + (target.on ? "" : " 请用“打开”查看此文件。"));
+   const file = localCopy || target.file, mode = localCopy ? "local-copy" : "local";
    const cache = `${appHome()}/mods/preview-plus/.cache`;
    const result = platform === "macos"
-     ? await exec("osascript", ["-l", "JavaScript", "-e", MAC_MEDIA, target.file, cache, String(page), type])
-     : await exec(platform === "windows" ? "python" : "python3", ["-c", PYTHON_IMAGE, target.file, cache]);
--  if (result.code !== 0) throw new Error(result.stderr.trim() || "Cannot preview this file.");
-+  if (result.code !== 0) throw new Error(result.stderr.trim() || "无法预览此文件。");
-   const media = JSON.parse(result.stdout.trim());
+     ? await exec("osascript", ["-l", "JavaScript", "-e", MAC_MEDIA, file, cache, String(page), type, mode])
+     : await exec(platform === "windows" ? "python" : "python3", ["-c", PYTHON_IMAGE, file, cache, type, mode]);
+-  if (result.code !== 0) throw new Error((localCopy ? "Local copy unavailable: " : "") + (result.stderr.trim() || "Cannot read this file."));
++  if (result.code !== 0) throw new Error((localCopy ? "本地副本不可用：" : "") + (result.stderr.trim() || "无法读取此文件。"));
+   return result.stdout.trim();
+ }
+ 
+ export async function loadMedia(target, page = 1, type = "image", roots = []) {
+   const media = JSON.parse(await mediaHelper(target, roots, page, type));
 -  if (!media.path?.startsWith("mods/preview-plus/.cache/") || !(media.width > 0 && media.height > 0 && media.pages > 0)) throw new Error("The media preview returned invalid data.");
 +  if (!media.path?.startsWith("mods/preview-plus/.cache/") || !(media.width > 0 && media.height > 0 && media.pages > 0)) throw new Error("媒体预览返回了无效数据。");
    return media;
+ }
+ 
+@@ -244,9 +244,10 @@
  }
  
  export async function openFile(target) {
@@ -409,23 +580,173 @@
    const command = platform === "macos" ? "open" : platform === "windows" ? "explorer.exe" : "xdg-open";
    const result = await exec(command, [target.file]);
 -  if (result.code !== 0) throw new Error("The system application could not open this file.");
+-}
 +  // explorer.exe 把请求转交给已运行的 shell 后自身非 0 退出，即使文件已打开。
 +  if (platform !== "windows" && result.code !== 0) throw new Error("系统应用无法打开此文件。");
++}
+--- a/mermaid.js
++++ b/mermaid.js
+@@ -128,16 +128,16 @@
+   }
+   const size = name => +(new RegExp(`<svg[^>]*\\s${name}="([\\d.]+)"`).exec(svg)?.[1] ?? 0);
+   const width = size("width"), height = size("height");
+-  if (!(width > 0 && height > 0) || width > 32768 || height > 32768) throw new Error("Diagram dimensions exceed the native preview limit.");
++  if (!(width > 0 && height > 0) || width > 32768 || height > 32768) throw new Error("图表尺寸超出原生预览上限。");
+   return { path, width, height };
  }
+ 
+ const cache = new Map();
+ export async function diagram(source, look) {
+-  if (source.length > 24000 || source.split("\n").length > 300) throw new Error("Diagram is too large (24,000 characters or 300 lines).");
++  if (source.length > 24000 || source.split("\n").length > 300) throw new Error("图表过大（超过 24,000 字符或 300 行）。");
+   const header = source.split("\n").map(line => line.trim()).find(line => line && !line.startsWith("%%")) || "";
+   if (!/^(?:(?:graph|flowchart)\s+(?:TD|TB|BT|LR|RL)\b|sequenceDiagram\b|stateDiagram(?:-v2)?\b|classDiagram\b|erDiagram\b)/.test(header))
+-    throw new Error("Supported diagrams: flowchart, sequence, state, class and ER.");
++    throw new Error("支持的图表类型：flowchart、sequence、state、class 和 ER。");
+   const colors = colorsFor(look.colors), font = look.font || FONT;
+   const key = JSON.stringify([source, colors, font]);
+   if (!cache.has(key)) {
 --- a/paths.js
 +++ b/paths.js
-@@ -35,9 +35,9 @@
-   if (/^https?:\/\//i.test(link)) return { url: link };
-   if (link.startsWith("//")) return { url: `https:${link}` };
-   if (!link || link.startsWith("#")) return { anchor: true };
+@@ -38,12 +38,12 @@
+   let anchor;
+   if (link.includes("#")) {
+     try { anchor = decodeURIComponent(link.slice(link.indexOf("#") + 1)); }
+-    catch { throw new Error("This link contains an invalid heading anchor."); }
++    catch { throw new Error("此链接包含无效的标题锚点。"); }
+   }
+   if (!link || link.startsWith("#")) return { anchor: anchor || "" };
 -  if (/^[a-z][a-z\d+.-]*:/i.test(link) && !/^[a-z]:[\\/]/i.test(link) && !link.startsWith("file:///")) throw new Error("This link type cannot be opened here.");
 +  if (/^[a-z][a-z\d+.-]*:/i.test(link) && !/^[a-z]:[\\/]/i.test(link) && !link.startsWith("file:///")) throw new Error("此链接类型无法在此打开。");
    let path = link.replace(/[?#].*$/, "").replace(/^file:\/\//, "");
 -  try { path = decodeURIComponent(path); } catch { throw new Error("This link contains an invalid file path."); }
 +  try { path = decodeURIComponent(path); } catch { throw new Error("此链接包含无效的文件路径。"); }
-   return { file: join(dirname(file), path) };
+   return { file: join(dirname(file), path), ...(anchor !== undefined ? { anchor } : {}) };
  }
  
+--- a/source-location.js
++++ b/source-location.js
+@@ -8,21 +8,21 @@
+ export function sourceRange(text, location, partial) {
+   const { line, column = 1, expectedLine, match } = location || {};
+   if (!Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(column) || column < 1)
+-    return { error: "Enter a positive line and column, such as 12:3." };
++    return { error: "请输入正数的行号和列号，例如 12:3。" };
+ 
+   let start = 0;
+   for (let row = 1; row < line; row++) {
+     const newline = text.indexOf("\n", start);
+-    if (newline < 0) return { error: "Line is outside the displayed source." };
++    if (newline < 0) return { error: "行号超出已显示的源码范围。" };
+     start = newline + 1;
+   }
+   const newline = text.indexOf("\n", start);
+   const end = newline === -1 ? text.length : newline - Number(text[newline - 1] === "\r");
+   const content = text.slice(start, end);
+   if (match !== undefined && (typeof match !== "string" || !match || typeof expectedLine !== "string"))
+-    return { error: "Selecting a match requires its text and the expected source line." };
++    return { error: "选择匹配项需要其文本和预期的源码行。" };
+   if (expectedLine !== undefined && (expectedLine !== content || (partial && newline === -1)))
+-    return { error: "The requested line could not be verified in the displayed source." };
++    return { error: "无法在已显示的源码中验证指定的行。" };
+ 
+   // Columns count Unicode code points. GPUI ranges count UTF-16 code units.
+   let offset = 0, remaining = column - 1;
+@@ -31,9 +31,9 @@
+     offset += character.length;
+     remaining--;
+   }
+-  if (remaining) return { error: "Column is outside the displayed line." };
++  if (remaining) return { error: "列号超出已显示的行范围。" };
+   if (match !== undefined && (!content.startsWith(match, offset) || /[\uDC00-\uDFFF]/.test(content.charAt(offset + match.length))))
+-    return { error: "The requested match no longer appears at this column." };
++    return { error: "指定的匹配项已不在该列。" };
+   return { range: { start: start + offset, end: start + offset + (match?.length ?? 0) } };
+ }
+ 
+--- a/structured-view.js
++++ b/structured-view.js
+@@ -7,12 +7,12 @@
+   if (!data) return div().flex_1();
+   if (data.error) return v_flex().flex_1().p(16).gap(8).text_size(12)
+     .child(div().text_color(colors.ansi1).child(data.error))
+-    .child(div().text_color(colors.muted).child("Open Source to inspect or edit the original text."));
++    .child(div().text_color(colors.muted).child("打开源码以查看或编辑原文。"));
+   const json = type === "json", visible = json ? jsonRows(data.value, panel.expanded) : data;
+   const id = `preview-data-${panel.selected.file}-${type}`, rows = visible.rows;
+   const column = v_flex().flex_1().min_h(0).min_w(0);
+-  if (visible.truncated) column.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child("Preview limit reached. Source retains the complete text."));
+-  if (!rows.length) return column.child(div().p(16).text_size(12).text_color(colors.muted).child("No rows."));
++  if (visible.truncated) column.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child("已达预览上限。源码保留完整文本。"));
++  if (!rows.length) return column.child(div().p(16).text_size(12).text_color(colors.muted).child("没有行。"));
+   const tableWidth = json ? null : data.widths.reduce((a, b) => a + b, 48);
+   const list = uniform_list(id, rows.length, index => json ? rows[index].path || "$" : String(index), range => rows.slice(range.start, range.end).map((row, offset) => {
+     const index = range.start + offset;
+--- a/structured.js
++++ b/structured.js
+@@ -58,13 +58,13 @@
+       if (c === "\r" && text[i + 1] === "\n") i++;
+       endRow();
+       if (rows.length === limits.rows && i + 1 < text.length) { truncated = true; break; }
+-    } else if (mode === "closed") throw new Error(`Unexpected text after a closing quote in row ${rows.length + 1}.`);
++    } else if (mode === "closed") throw new Error(`第 ${rows.length + 1} 行的结束引号后有多余文本。`);
+     else if (c === '"') {
+-      if (mode !== "start") throw new Error(`Unexpected quote in row ${rows.length + 1}.`);
++      if (mode !== "start") throw new Error(`第 ${rows.length + 1} 行出现了意外的引号。`);
+       mode = "quoted";
+     } else { cell += c; mode = "plain"; }
+   }
+-  if (mode === "quoted") throw new Error(`Unclosed quoted field in row ${rows.length + 1}.`);
++  if (mode === "quoted") throw new Error(`第 ${rows.length + 1} 行的引号字段未闭合。`);
+   if (!ended && text.length && rows.length < limits.rows) endRow();
+   const count = rows.reduce((n, r) => Math.max(n, r.length), 0);
+   const widths = Array.from({ length: count }, (_, i) => Math.min(320, Math.max(80, ...rows.slice(0, 200).map(r => Math.min((r[i] || "").length, 40) * 7 + 20))));
+@@ -72,7 +72,7 @@
+ }
+ 
+ export function structuredPreview(type, text, truncated = false) {
+-  if (truncated) return { error: "This file is truncated. Use Source to inspect the available text." };
++  if (truncated) return { error: "此文件已截断。请用源码查看可用文本。" };
+   try {
+     if (type === "json") return { value: JSON.parse(text.replace(/^\uFEFF/, "")) };
+     return parseDelimited(text, delimiterOf(type, text));
+--- a/tree.js
++++ b/tree.js
+@@ -10,13 +10,13 @@
+   if (!on && window()?.platform === "windows") {
+     const command = "& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } }) | ConvertTo-Json -Compress } '" + path.replaceAll("'", "''") + "'";
+     const result = await exec("powershell", ["-NoProfile", "-Command", command]);
+-    if (result.code !== 0) throw new Error(result.stderr || "Cannot list this folder");
++    if (result.code !== 0) throw new Error(result.stderr || "无法列出此文件夹");
+     const entries = JSON.parse(result.stdout || "[]");
+     return Array.isArray(entries) ? entries : [entries];
+   }
+   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ] && [ ! -L "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
+   const result = await exec("sh", ["-c", script, "preview-plus", path], { on });
+-  if (result.code !== 0) throw new Error(result.stderr || "Cannot list this folder");
++  if (result.code !== 0) throw new Error(result.stderr || "无法列出此文件夹");
+   const fields = result.stdout.split("\0"), entries = [];
+   for (let i = 0; i + 1 < fields.length; i += 2) entries.push({ name: fields[i + 1], dir: fields[i] === "d" });
+   return entries;
+@@ -87,7 +87,7 @@
+           if (this.loading) this.dirty = true; else this.refresh(cx);
+         }
+       } catch (error) {
+-        if (this.current()) { this.error = `Live refresh unavailable: ${String(error.message || error)}`; cx.notify(); }
++        if (this.current()) { this.error = `实时刷新不可用：${String(error.message || error)}`; cx.notify(); }
+       } finally {
+         token.pending?.cancel();
+         if (this.watching === token) this.watching = null;
+@@ -135,7 +135,7 @@
+ 
+   render(colors, openFile) {
+     return v_flex().id("preview-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], colors, openFile))
+-      .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child(this.error || (this.loading ? "Loading files…" : this.location.cwd ? "No files" : "No folder"))))
+-      .when(this.limited, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child("File list limited to 500 entries per folder and 5,000 total.")));
++      .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child(this.error || (this.loading ? "正在加载文件…" : this.location.cwd ? "没有文件" : "没有文件夹"))))
++      .when(this.limited, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child("文件列表限制为每个文件夹 500 项、总计 5,000 项。")));
+   }
+ }
 --- /dev/null
 +++ b/encoding.js
 @@ -0,0 +1,112 @@
@@ -541,129 +862,3 @@
 +    await unlink(newFile).catch(() => {});
 +  }
 +}
---- a/tree.js
-+++ /dev/null
-@@ -1,123 +0,0 @@
--// Directory enumeration and bounds adapted from Herdr's Apache-2.0 Files mod.
--import { div } from "gpui-kit";
--import { h_flex, v_flex } from "gpui-base";
--import { exec, watchFolder, window } from "herdr";
--import { join, normalize } from "./paths.js";
--
--const PER_FOLDER = 500, TOTAL = 5000;
--
--async function directory(path, on) {
--  if (!on && window()?.platform === "windows") {
--    const command = "& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } }) | ConvertTo-Json -Compress } '" + path.replaceAll("'", "''") + "'";
--    const result = await exec("powershell", ["-NoProfile", "-Command", command]);
--    if (result.code !== 0) throw new Error(result.stderr || "Cannot list this folder");
--    const entries = JSON.parse(result.stdout || "[]");
--    return Array.isArray(entries) ? entries : [entries];
--  }
--  const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ] && [ ! -L "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
--  const result = await exec("sh", ["-c", script, "preview-plus", path], { on });
--  if (result.code !== 0) throw new Error(result.stderr || "Cannot list this folder");
--  const fields = result.stdout.split("\0"), entries = [];
--  for (let i = 0; i + 1 < fields.length; i += 2) entries.push({ name: fields[i + 1], dir: fields[i] === "d" });
--  return entries;
--}
--
--export class Tree {
--  constructor(location, current) {
--    this.location = location; this.current = current;
--    this.entries = new Map(); this.folders = new Set(); this.pending = new Set();
--    this.loading = false; this.error = null; this.limited = false; this.marks = {};
--  }
--
--  async load(path) {
--    const entries = await directory(join(this.location.cwd, path), this.location.on);
--    if (!this.current() || (path && !this.folders.has(path))) return;
--    const used = [...this.entries].filter(([p]) => p !== path).reduce((n, [, values]) => n + values.length, 0);
--    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
--    if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
--  }
--
--  refresh(cx) {
--    if (!this.location.cwd || this.loading || !this.current()) return;
--    this.loading = true; this.limited = false;
--    cx.spawn(async cx => {
--      try {
--        for (const path of ["", ...this.folders]) {
--          if (!this.current()) return;
--          // A removed expanded folder must not prevent the rest of the tree reloading.
--          try { await this.load(path); }
--          catch (error) { if (!path) throw error; this.entries.delete(path); }
--        }
--        const options = { cwd: this.location.cwd, on: this.location.on };
--        const top = await exec("git", ["rev-parse", "--show-toplevel"], options).catch(() => null);
--        const marks = {};
--        if (top?.code === 0) {
--          const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"], options).catch(() => null);
--          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
--            const xy = entry.slice(0, 2);
--            marks[join(top.stdout.trim(), entry.slice(3))] = xy === "??" || xy.includes("A") ? "A" : xy.includes("D") ? "D" : xy.includes("U") ? "U" : "M";
--          }
--        }
--        if (this.current()) { this.marks = marks; this.error = null; }
--      } catch (error) { if (this.current()) this.error = String(error.message || error); }
--      finally {
--        if (this.current()) {
--          this.loading = false;
--          if (this.dirty) { this.dirty = false; this.refresh(cx); }
--          cx.notify();
--        }
--      }
--    });
--  }
--
--  watch(cx) {
--    if (this.location.on || !this.location.cwd) return;
--    cx.spawn(async cx => {
--      try {
--        while (this.current()) {
--          await watchFolder(this.location.cwd);
--          if (!this.current()) return;
--          if (this.loading) this.dirty = true; else this.refresh(cx);
--        }
--      } catch { /* Refresh remains available if an OS watcher cannot be created. */ }
--    });
--  }
--
--  toggle(path, cx) {
--    if (this.folders.has(path)) {
--      for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) { this.folders.delete(folder); this.entries.delete(folder); }
--    } else {
--      this.folders.add(path);
--      if (!this.entries.has(path) && !this.pending.has(path)) {
--        this.pending.add(path);
--        cx.spawn(async cx => {
--          try { await this.load(path); }
--          catch (error) { if (this.current()) this.error = String(error.message || error); }
--          finally { this.pending.delete(path); cx.notify(); }
--        });
--      }
--    }
--    cx.notify();
--  }
--
--  rows(prefix, depth, out, colors, openFile) {
--    if (depth > 40) return out;
--    for (const entry of this.entries.get(prefix) || []) {
--      if (out.length >= TOTAL) break;
--      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[normalize(join(this.location.cwd, path))];
--      out.push(h_flex().id(`preview-file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_default().hover(s => s.bg(colors.hover))
--        .on_click((_event, cx) => entry.dir ? this.toggle(path, cx) : openFile({ file: join(this.location.cwd, path), root: this.location.cwd, on: this.location.on }, cx))
--        .child(div().w(12).flex_none().text_color(colors.muted).child(entry.dir ? open ? "⌄" : "›" : ""))
--        .child(div().flex_1().min_w(0).truncate().text_color(colors.foreground).child(entry.name))
--        .when(Boolean(mark), el => el.child(div().text_size(12).text_color(mark === "A" ? colors.ansi2 : mark === "D" || mark === "U" ? colors.ansi1 : colors.ansi3).child(mark))));
--      if (entry.dir && open) this.rows(path, depth + 1, out, colors, openFile);
--    }
--    return out;
--  }
--
--  render(colors, openFile) {
--    return v_flex().id("preview-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], colors, openFile))
--      .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child(this.error || (this.loading ? "Loading files…" : this.location.cwd ? "No files" : "No folder"))))
--      .when(this.limited, el => el.child(div().p(16).text_size(12).text_color(colors.muted).child("File list limited to 500 entries per folder and 5,000 total.")));
--  }
--}

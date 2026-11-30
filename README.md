@@ -11,8 +11,8 @@
 
 | mod | 作用 | 来源 | 依赖 |
 | --- | --- | --- | --- |
-| [files-plus](mods/files-plus/) | 文件树面板：多根工作区、右键菜单、拖入复制、拖拽插入 `@`、VS Code 图标 | herdr-mods | 建议搭配 preview-plus |
-| [preview-plus](mods/preview-plus/) | 文件预览与编辑：文本、Markdown、图片、PDF，支持 UTF-8/GBK | herdr-mods | 由 files-plus 传入文件 |
+| [files-plus](mods/files-plus/) | 文件树面板：多根工作区、搜索、浏览模式、右键菜单、拖入复制、拖拽插入 `@`、VS Code 图标 | herdr-mods | 建议搭配 preview-plus |
+| [preview-plus](mods/preview-plus/) | 文件预览与编辑：文本、Markdown（含 Mermaid/大纲）、JSON/CSV、图片、PDF，支持 UTF-8/GBK | herdr-mods | 由 files-plus 传入文件 |
 | [git-changes](mods/git-changes/) | Git 面板：暂存与提交、提交历史图、主区域 diff | herdr-git-changes | 无 |
 | [tabs-graph](mods/tabs-graph/) | 标签栏：文件 / 更改面板开关，每个空间记住上次选择 | 无，克隆 Herdr 内置 tabs | 无 |
 
@@ -20,7 +20,7 @@
 
 ## 环境要求
 
-- Herdr 0.1.16（本仓库当前验证的版本）。用 `herdr-app --version` 查看。
+- Herdr 0.1.18（本仓库当前验证的版本）。用 `herdr-app --version` 查看。
 - app home：`~/.config/herdr-app`，可用 `HERDR_APP_HOME` 覆盖。
 - 可选 `node`：files-plus 用它批量预读目录；没有时自动回退 PowerShell。
 - 可选 Python 3：preview-plus 用它读 GBK/GB18030 和图片；只用标准库。
@@ -116,18 +116,22 @@ Herdr 会热重载 mod；个别情况下需要重启应用。
   路径不会被截断。
 - files-plus：`node` 批量读取目录并预取；修复打开文件时的查重与点击丢失；
   Material Icon Theme 图标；所有文件交给 preview-plus；从系统拖入即复制；
-  watch 缺失时兜底刷新。
-- preview-plus：删去与 files-plus 重复的文件树；GBK/GB18030 双向编辑；
-  Markdown 默认源码；watch 事件去抖。
-- git-changes：本地轮询改为 `watchFolder` 驱动，远程保留 10 秒轮询。
-- tabs-graph：去掉已废弃的 Git 按钮，加入文件 / 更改面板开关。
+  watch 缺失时兜底刷新；随上游加入文件名搜索、浏览模式（不改变工作区根）、
+  把多根工作区路径粘贴进 agent 输入框。
+- preview-plus：GBK/GB18030 双向编辑；Markdown 默认源码；watch 事件去抖；
+  保留上游的 Mermaid 图表、Markdown 大纲、JSON/CSV 结构化预览、源码导航
+  （转到行/查找）和远程图片/PDF 本地副本预览。
+- git-changes：本地轮询改为 `watchFolder` 驱动，远程保留 10 秒轮询；合并上游
+  的菜单动作上下文修复（切换仓库后不会误操作）。
+- tabs-graph：基于 Herdr 0.1.18 内置 tabs 重建，保留文件 / 更改面板开关，
+  随内置版本获得 agent 标题跟随、滚轮切换与自动滚动。
 
 本地修改通过 `patches/` 下的补丁记录，补丁只含代码差异，不含图标资产。
 维护者更新上游、生成补丁的流程见 `CLAUDE.md`。
 
 ## 兼容性与已知限制
 
-- 主要在 Windows 11 + Herdr 0.1.16 上验证；macOS/Linux 只保证代码层面
+- 主要在 Windows 11 + Herdr 0.1.18 上验证；macOS/Linux 只保证代码层面
   可运行，未做完整回归。
 - files-plus 的多根工作区（一个面板挂多个根目录）沿用上游的平台限制，
   Windows 上不启用：添加根目录按钮隐藏，面板始终显示单根。
@@ -169,6 +173,8 @@ files-plus 可见时每 10 秒兜底刷新；Herdr 的 `watchFolder` 在 mod 热
 - 本仓库原创修改：MIT，见 [LICENSE](LICENSE)。
 - Herdr 内置 mod 派生部分：Apache-2.0；git-changes 含 herdr-git-graph（MIT）
   与 Lucide（ISC，部分派生自 Feather、MIT）代码；文件图标为
-  Material Icon Theme（MIT）。
+  Material Icon Theme（MIT）；preview-plus 的 Mermaid 渲染器含
+  beautiful-mermaid（MIT）、elkjs（EPL-2.0）、entities（BSD-2-Clause）等
+  第三方组件。
 - 完整的来源、许可与涉及范围见 [THIRD_PARTY.md](THIRD_PARTY.md)，许可正文
   在 `LICENSES/`。重新分发时请保留这些文件。

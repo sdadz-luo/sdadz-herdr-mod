@@ -12,9 +12,12 @@ import os
 import sys
 
 # 图标资产体积大且版本固定，不进补丁；来源与版本记录在各 mod 的 README。
+# 上游包内的分发文件（许可、测试、构建产物）由根 THIRD_PARTY.md 与 LICENSES/ 统一
+# 管理，也不进补丁，避免补丁把上游新增的许可文件记成「本地删除」。
 SKIP = {"RECIPE.md", "preview.png", "gpui-kit.d.ts", "jsconfig.json", "README.md", "AGENTS.md",
-        "icons.js", "LICENSE-material-icon-theme.txt"}
-SKIP_DIRS = {"icons"}
+        "icons.js", "LICENSE-material-icon-theme.txt", "LICENSE", "THIRD_PARTY.md",
+        "package.json", "package-lock.json"}
+SKIP_DIRS = {"icons", "licenses", "tests", "examples", "build"}
 
 
 def files(base):

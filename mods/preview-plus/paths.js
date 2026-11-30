@@ -21,7 +21,8 @@ export function dirname(path) {
 }
 export const join = (base, path) => normalize(absolute(path) ? path : `${base}/${path}`);
 export const extension = path => basename(path).split(".").pop().toLowerCase();
-export const kind = path => IMAGES.has(extension(path)) ? "image" : extension(path) === "pdf" ? "pdf" : ["md", "markdown"].includes(extension(path)) ? "markdown" : "text";
+export const kind = path => IMAGES.has(extension(path)) ? "image" : ["pdf", "json", "csv", "tsv"].includes(extension(path)) ? extension(path) : ["md", "markdown"].includes(extension(path)) ? "markdown" : "text";
+export const richText = type => ["markdown", "json", "csv", "tsv"].includes(type);
 
 export function target(value) {
   if (!value || typeof value.file !== "string" || !absolute(value.file)) return null;
@@ -34,11 +35,16 @@ export function resolveLink(file, href) {
   const link = href.trim().replace(/\\([\\`*{}\[\]()#+.!_> -])/g, "$1");
   if (/^https?:\/\//i.test(link)) return { url: link };
   if (link.startsWith("//")) return { url: `https:${link}` };
-  if (!link || link.startsWith("#")) return { anchor: true };
+  let anchor;
+  if (link.includes("#")) {
+    try { anchor = decodeURIComponent(link.slice(link.indexOf("#") + 1)); }
+    catch { throw new Error("此链接包含无效的标题锚点。"); }
+  }
+  if (!link || link.startsWith("#")) return { anchor: anchor || "" };
   if (/^[a-z][a-z\d+.-]*:/i.test(link) && !/^[a-z]:[\\/]/i.test(link) && !link.startsWith("file:///")) throw new Error("此链接类型无法在此打开。");
   let path = link.replace(/[?#].*$/, "").replace(/^file:\/\//, "");
   try { path = decodeURIComponent(path); } catch { throw new Error("此链接包含无效的文件路径。"); }
-  return { file: join(dirname(file), path) };
+  return { file: join(dirname(file), path), ...(anchor !== undefined ? { anchor } : {}) };
 }
 
 export function imageSize(width, height, viewport, zoom) {

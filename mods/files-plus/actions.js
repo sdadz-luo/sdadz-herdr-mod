@@ -1,5 +1,6 @@
-import { exec, focused, panes, spaces, window, home, appHome, readTextFile, shared, setShared, run } from "herdr";
+import { agents, exec, focused, panes, spaces, terminals, window, home, appHome, readTextFile, shared, setShared, run } from "herdr";
 import { basename, dirname, joinPath, contains, relativePath, pathKey, workspaceOf } from "./roots.js";
+import { browsingFolder } from "./browsing.js";
 import { textWidth } from "./metrics.js";
 
 export function menuLayout(items, statusText, metrics, viewport, pointer, zoom = 1) {
@@ -44,7 +45,7 @@ export function captureTarget(space, path, kind, root, on, physicalRoot = root) 
     const tab = spaces().find(s => s.id === space)?.tabs.find(t => t.active);
     const candidates = panes().filter(p => p.tab === tab?.id && p.terminal);
     const pane = candidates.find(p => p.focused) || candidates.find(p => p.program?.agent) || candidates[0];
-    if (pane) active = { pane: pane.pane, terminal: pane.terminal, cwd: pane.cwd };
+    if (pane) active = { pane: pane.pane, terminal: pane.shown || pane.terminal, cwd: pane.cwd };
   }
   return { space, path, kind, root, physicalRoot, on: on ?? null, active };
 }
@@ -52,6 +53,7 @@ export function ensureTarget(target) {
   if (!spaces().some(s => s.id === target.space && s.machine === target.on)) throw new Error("目标工作空间已不可用");
 }
 export function reference(target) {
+  if (/[\x00-\x1f\x7f]/.test(target.path)) throw new Error("File references cannot contain control characters");
   let cwd = target.active?.cwd;
   // Herdr reports physical terminal cwd paths; workspace roots keep their spelling.
   if (cwd && target.physicalRoot && contains(target.physicalRoot, cwd)) {
@@ -59,24 +61,80 @@ export function reference(target) {
     cwd = relative === "." ? target.root : joinPath(target.root, relative);
   }
   const path = cwd && contains(target.root, cwd) && contains(cwd, target.path) ? relativePath(cwd, target.path) : target.path;
-  return `@${/[\s"\\]/.test(path) ? JSON.stringify(path) : path} `;
+  return `@${/[\s'"\\]/.test(path) ? JSON.stringify(path) : path} `;
 }
-export async function insertReference(target, cx) {
+function workspaceContext(target) {
+  const entry = workspaceOf(target.space);
+  if (!entry || entry.error || browsingFolder(target.space, target.on)) return null;
+  const paths = [...new Set(entry.folders.map(folder => folder.path))];
+  if (paths.length < 2 || paths.some(path => /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(path))) return null;
+  const space = spaces().find(s => s.active && s.id === target.space && s.machine === target.on);
+  const tab = space?.tabs.find(t => t.active)?.id, address = target.active?.terminal;
+  if (!tab || !address || address.includes("/")) return null; // Declared workspaces are local.
+  const focus = focused();
+  if (focus && (focus.space !== space.id || focus.tab !== tab || focus.terminal && (focus.shown || focus.terminal) !== address)) return null;
+  const agent = agents().find(a => a.address === address && a.space === space.id && a.tab === tab);
+  if (agent?.status !== "idle" && agent?.status !== "done") return null;
+  const terminal = terminals().find(t => t.address === address && t.state === "live");
+  if (!terminal) return null;
+  return { tab, file: entry.file ?? null, paths, app: agent.app ?? null, created: terminal.created_ms ?? null };
+}
+
+export function captureWorkspaceContext(target) {
+  if (target.kind !== "root") return null;
+  const context = workspaceContext(target);
+  if (!context?.paths.includes(target.path)) return null;
+  if (!focused()?.terminal && agents().filter(a => a.space === target.space && a.tab === context.tab).length !== 1) return null;
+  return context;
+}
+
+export async function insertWorkspaceContext(target, cx, current) {
+  const context = target.workspaceContext;
+  const validate = () => {
+    const live = current() && workspaceContext(target);
+    if (!live || live.tab !== context.tab || live.file !== context.file || live.app !== context.app || live.created !== context.created ||
+      JSON.stringify(live.paths) !== JSON.stringify(context.paths)) {
+      throw new Error("工作区根或 agent 终端已变化。请重新打开根目录菜单再试。");
+    }
+  };
+  // A single line also avoids passing a line break to agents using an unbracketed paste mode.
+  await pasteCaptured(target, cx, () => {
+    const roots = context.paths.map(path => JSON.stringify(path)).join(", ");
+    return `This session is in a multi-root workspace with these root directories: ${roots}. Check each listed root for applicable harness or instruction files.`;
+  }, validate);
+}
+
+export async function insertReference(target, cx) { await pasteCaptured(target, cx, () => reference(target)); }
+
+async function pasteCaptured(target, cx, getText, validate) {
   ensureTarget(target);
   const active = target.active;
   if (!active?.terminal) throw new Error("此工作空间没有活动终端");
-  const space = spaces().find(s => s.id === target.space), tabs = new Set(space.tabs.map(t => t.id));
-  if (active.pane && !panes().some(p => p.pane === active.pane && tabs.has(p.tab) && p.terminal)) throw new Error("目标终端已不可用");
+  const machine = active.terminal.includes("/") ? active.terminal.split("/")[0] : null;
+  if (machine !== target.on) throw new Error("文件与捕获的终端不在同一台机器上");
+  const validateDestination = () => {
+    ensureTarget(target);
+    const space = spaces().find(s => s.id === target.space), tabs = new Set(space.tabs.map(t => t.id));
+    if (active.pane && !panes().some(p => p.pane === active.pane && tabs.has(p.tab) && (p.shown || p.terminal) === active.terminal)) throw new Error("目标终端已不可用");
+    validate?.();
+  };
+  validateDestination();
   const previous = cx.read_from_clipboard();
+  const text = getText();
   // run() queues a command. Yield before reading focus or restoring clipboard text.
   run("pane.focus", { terminal: active.terminal });
   await cx.sleep(0);
-  if (focused()?.terminal !== active.terminal && focused()?.shown !== active.terminal) throw new Error("无法聚焦目标终端");
   try {
-    cx.write_to_clipboard(reference(target));
+    validateDestination();
+    const destination = focused();
+    if ((destination?.shown || destination?.terminal) !== active.terminal) throw new Error("无法聚焦目标终端");
+    cx.write_to_clipboard(text);
+    validateDestination();
+    const receiving = focused();
+    if ((receiving?.shown || receiving?.terminal) !== active.terminal) throw new Error("粘贴前目标终端已变化");
     run("terminal.paste");
     await cx.sleep(0);
-  } finally { if (previous !== undefined) cx.write_to_clipboard(previous); }
+  } finally { if (previous !== undefined && cx.read_from_clipboard() === text) cx.write_to_clipboard(previous); }
 }
 export function validateName(name) {
   if (!name.trim() || name === "." || name === ".." || /[/\\\x00-\x1f\x7f]/.test(name)) throw new Error("名称不能包含路径分隔符或控制字符");
@@ -244,6 +302,7 @@ export function menuItems(target) {
   const clip = shared(CLIPBOARD), root = target.kind === "root" || target.path === target.root;
   return [
     { id: "agent", label: "插入到 agent（@）", enabled: Boolean(target.active?.terminal) },
+    ...(target.workspaceContext ? [{ id: "workspace-context", label: "将工作区根粘贴到 agent", enabled: true }] : []),
     { id: "copy", label: "复制", enabled: true },
     { id: "paste", label: "粘贴", enabled: Boolean(clip && clip.on === target.on) },
     { id: "path", label: "复制路径", enabled: true },

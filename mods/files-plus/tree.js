@@ -123,7 +123,7 @@ export class TreeView extends View {
   update(p) { this.data = p; }
   render() {
     const { chunks, panel, look } = this.data;
-    return v_flex().id("files-tree").w_full().min_w(0).flex_1().min_h(0).overflow_y_scrollbar().p(6)
+    return v_flex().id("files-tree").track_focus(panel.handle).w_full().min_w(0).flex_1().min_h(0).overflow_y_scrollbar().p(6)
       .on_mouse_down("right", (event, cx) => { if (!panel.workspace && panel.root) panel.menu(panel.root, "dir", panel.root, event, cx); })
       // 空白处没有具体行，交给当前活动根目录。
       .on_drop((event, cx) => { panel.dropFiles(null, event.paths); cx.stop_propagation(); })

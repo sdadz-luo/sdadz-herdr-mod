@@ -49,7 +49,7 @@ herdr-mods/
 | files-plus | `linziyanleo/herdr-mods` | `mods/files-plus/README.md` |
 | preview-plus | `linziyanleo/herdr-mods` | `mods/preview-plus/README.md` |
 | git-changes | `aBER0724/herdr-git-changes` | `mods/git-changes/README.md` |
-| tabs-graph | 无（克隆 Herdr 自带 `tabs`） | `mods/tabs-graph/README.md` |
+| tabs-graph | 无（基于 Herdr 0.1.18 内置 `tabs` 重建） | `mods/tabs-graph/README.md` |
 
 `git-graph` 已删除，功能并入 git-changes 的 History 页。
 
@@ -65,7 +65,8 @@ bash scripts/install.sh [mod ...]
 
 同步上游：
 
-1. 临时克隆上游到 `.tmp/`，只读它要装的 `mods/<name>/` 目录。
+1. 临时克隆上游到 `.tmp/`，只读它要装的 `<name>/mods/<name>/` 目录
+   （上游 2026-11-27 起的结构；更早版本在仓库根下的 `mods/<name>/`）。
 2. 覆盖到本仓库 `mods/<name>/`。
 3. 重新应用或重新生成补丁（见下）。
 4. 运行 `bash scripts/install.sh <name>`。
