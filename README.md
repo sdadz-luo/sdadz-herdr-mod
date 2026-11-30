@@ -11,7 +11,7 @@
 
 | mod | 作用 | 来源 | 依赖 |
 | --- | --- | --- | --- |
-| [files-plus](mods/files-plus/) | 文件树面板：多根工作区、搜索、浏览模式、右键菜单、拖入复制、拖拽插入 `@`、VS Code 图标 | herdr-mods | 建议搭配 preview-plus |
+| [files-plus](mods/files-plus/) | 文件树面板：多根工作区、搜索、浏览模式、右键菜单、拖入复制、拖拽移动、拖拽插入 `@`、VS Code 图标 | herdr-mods | 建议搭配 preview-plus |
 | [preview-plus](mods/preview-plus/) | 文件预览与编辑：文本、Markdown（含 Mermaid/大纲）、JSON/CSV、图片、PDF，支持 UTF-8/GBK | herdr-mods | 由 files-plus 传入文件 |
 | [git-changes](mods/git-changes/) | Git 面板：暂存与提交、提交历史图、主区域 diff | herdr-git-changes | 无 |
 | [tabs-graph](mods/tabs-graph/) | 标签栏：文件 / 更改面板开关，每个空间记住上次选择 | 无，克隆 Herdr 内置 tabs | 无 |
@@ -116,6 +116,7 @@ Herdr 会热重载 mod；个别情况下需要重启应用。
   路径不会被截断。
 - files-plus：`node` 批量读取目录并预取；修复打开文件时的查重与点击丢失；
   Material Icon Theme 图标；所有文件交给 preview-plus；从系统拖入即复制；
+  树内拖拽移动（同名自动改名）；变更后定向刷新，删除的条目立即消失；
   watch 缺失时兜底刷新；随上游加入文件名搜索、浏览模式（不改变工作区根）、
   把多根工作区路径粘贴进 agent 输入框。
 - preview-plus：GBK/GB18030 双向编辑；Markdown 默认源码；watch 事件去抖；

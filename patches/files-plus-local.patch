@@ -7,8 +7,12 @@
  import { browsingFolder } from "./browsing.js";
  import { textWidth } from "./metrics.js";
  
-@@ -18,13 +18,24 @@
- export const CLIPBOARD = "files-plus.clipboard", REVISION = "files-plus.revision";
+@@ -15,16 +15,27 @@
+   return { width, height, ...(at ? { at } : {}) };
+ }
+ 
+-export const CLIPBOARD = "files-plus.clipboard", REVISION = "files-plus.revision";
++export const CLIPBOARD = "files-plus.clipboard", REVISION = "files-plus.revision", CHANGES = "files-plus.changes";
  const windows = on => !on && window().platform === "windows";
  const destination = target => target.kind === "file" ? dirname(target.path) : target.path;
 -async function checked(command, args, on) {
@@ -100,14 +104,21 @@
    return result.code === 0;
  }
  export async function availablePath(dir, name, kind, on) {
-@@ -146,38 +157,100 @@
+@@ -146,94 +157,209 @@
      const path = joinPath(dir, candidate);
      if (!await exists(path, on)) return path;
    }
 -  throw new Error("No available copy name in this folder");
+-}
+-export function changed() { setShared(REVISION, (Number(shared(REVISION)) || 0) + 1); }
 +  throw new Error("此文件夹中没有可用的副本名称");
- }
- export function changed() { setShared(REVISION, (Number(shared(REVISION)) || 0) + 1); }
++}
++// 受影响目录随 revision 一起交给面板，让它只重读这些目录而不是整棵树；
++// 空列表退回全量刷新（工作区根变化等）。
++export function changed(paths = []) {
++  setShared(REVISION, (Number(shared(REVISION)) || 0) + 1);
++  setShared(CHANGES, { at: Date.now(), paths: paths.filter(path => typeof path === "string" && path) });
++}
  
  export async function paste(target) {
    ensureTarget(target);
@@ -132,10 +143,11 @@
 -    await powershell('param($src,$dst) if (Test-Path -LiteralPath $dst) { throw "The destination already exists" }; Copy-Item -LiteralPath $src -Destination $dst -Recurse -ErrorAction Stop', [source.path, path]);
 +    await powershell('param($src,$dst) if (Test-Path -LiteralPath $dst) { throw "目标已存在" }; Copy-Item -LiteralPath $src -Destination $dst -Recurse -ErrorAction Stop', [source.path, path]);
    } else await checked("cp", ["-R", "-P", "-n", source.path, path], target.on);
-   changed();
+-  changed();
++  changed([dirname(source.path), dir]);
    return path;
- }
- 
++}
++
 +// 外部拖入可能一次来很多文件，逐项开进程检查和改名在 Windows 上太慢，
 +// 整批交给一次 PowerShell。任务 JSON 同样嵌进脚本，由 psQuote 负责转义。
 +const dropCopyScript = job => [
@@ -196,8 +208,8 @@
 +    } catch (error) { failed.push({ from: source, error: error.message || String(error) }); }
 +  }
 +  return { copied, failed };
-+}
-+
+ }
+ 
  export async function createEntry(target, kind, name) {
    ensureTarget(target); validateName(name);
    const path = joinPath(destination(target), name);
@@ -208,8 +220,10 @@
 +    await powershell('param($p,$kind) if (Test-Path -LiteralPath $p) { throw "已存在同名条目" }; New-Item -Path $p -ItemType $kind -ErrorAction Stop | Out-Null', [path, kind === "file" ? "File" : "Directory"]);
    } else if (kind === "file") await shell('set -C; : > "$1"', [path], target.on);
    else await checked("mkdir", [path], target.on);
-   changed();
-@@ -186,10 +259,10 @@
+-  changed();
++  changed([destination(target)]);
+   return path;
+ }
  
  export async function renameEntry(target, name) {
    ensureTarget(target); validateName(name);
@@ -221,9 +235,47 @@
 +  if (await exists(path, target.on)) throw new Error("已存在同名条目");
    if (windows(target.on)) await powershell('param($p,$name) Rename-Item -LiteralPath $p -NewName $name -ErrorAction Stop', [target.path, name]);
    else await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
-   changed();
-@@ -198,7 +271,7 @@
+-  changed();
++  changed([dirname(target.path), target.path]);
+   return path;
+ }
  
++// 一次进程内完成自动改名和移动，规则与 availablePath 一致：name copy、name copy 2。
++const moveScript = [
++  "const fs=require('fs'),path=require('path');",
++  "const src=process.argv[1],dir=process.argv[2];",
++  "let isDir;try{isDir=fs.statSync(src).isDirectory()}catch{process.exit(1)}",
++  "const leaf=path.basename(src),dot=isDir?-1:leaf.lastIndexOf('.');",
++  "const stem=dot>0?leaf.slice(0,dot):leaf,ext=dot>0?leaf.slice(dot):'';",
++  "let target=path.join(dir,leaf);",
++  "for(let n=1;fs.existsSync(target);n++)target=path.join(dir,stem+(n===1?' copy':' copy '+n)+ext);",
++  "fs.renameSync(src,target);process.stdout.write(target);",
++].join("");
++
++// 树内拖拽的移动。同名冲突按复制规则自动改名；跨卷或占用失败时回退 PowerShell。
++export async function moveEntry(target, dir) {
++  ensureTarget(target);
++  if (target.kind === "root") throw new Error("工作区根目录不能移动");
++  if (pathKey(dirname(target.path)) === pathKey(dir)) throw new Error("已在目标文件夹中");
++  if (target.kind === "dir" && contains(target.path, dir)) throw new Error("文件夹不能移动到自身或其子目录");
++  let path;
++  if (windows(target.on)) {
++    // 一次 node 调用完成存在检查、自动改名和移动：每步都用 PowerShell 会多出
++    // 两三次进程启动，单个文件移动要近一秒。只读、占用、跨卷等失败再回退。
++    const node = await exec("node", ["-e", moveScript, target.path, dir]).catch(() => null);
++    if (node?.code === 0 && node.stdout.trim()) path = node.stdout.trim();
++    else {
++      path = await availablePath(dir, basename(target.path), target.kind, target.on);
++      await powershell('param($src,$dst) Move-Item -LiteralPath $src -Destination $dst -ErrorAction Stop', [target.path, path]);
++    }
++  } else {
++    path = await availablePath(dir, basename(target.path), target.kind, target.on);
++    await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
++  }
++  changed([dirname(target.path), dir, target.path]);
++  return path;
++}
++
  export async function trashEntry(target) {
    ensureTarget(target);
 -  if (target.kind === "root" || target.path === target.root || /^[a-z]?:?\/$/i.test(target.path)) throw new Error("Workspace roots cannot be removed here");
@@ -231,7 +283,17 @@
    if (!target.on && window().platform === "macos") {
      const trash = joinPath(home(), ".Trash");
      await checked("mkdir", ["-p", trash], null);
-@@ -210,30 +283,39 @@
+     const path = await availablePath(trash, basename(target.path), target.kind, null);
+     await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], null);
+-  } else if (windows(target.on)) await powershell('param($p) Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop', [target.path]);
+-  else await checked("rm", ["-rf", "--", target.path], target.on);
+-  changed();
++  } else if (windows(target.on)) {
++    // node 启动比 PowerShell 快；只读属性、文件占用等失败再交给 Remove-Item -Force。
++    const node = await exec("node", ["-e", "require('fs').rmSync(process.argv[1], { recursive: true, force: true, maxRetries: 3 })", target.path]).catch(() => null);
++    if (!node || node.code !== 0) await powershell('param($p) Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop', [target.path]);
++  } else await checked("rm", ["-rf", "--", target.path], target.on);
++  changed([dirname(target.path), target.path]);
  }
  export async function reveal(target) {
    ensureTarget(target);
@@ -338,15 +400,109 @@
    }
 --- a/drag.js
 +++ b/drag.js
-@@ -28,7 +28,7 @@
+@@ -1,47 +1,91 @@
+ import { div, svg } from "gpui-kit";
+ import { h_flex } from "gpui-base";
+-import { props, openOverlay, closeOverlay } from "herdr";
+-import { basename } from "./roots.js";
+-import { insertReference } from "./actions.js";
++import { props, openOverlay, closeOverlay, notify } from "herdr";
++import { basename, contains, dirname, pathKey } from "./roots.js";
++import { insertReference, moveEntry } from "./actions.js";
+ import { metrics, textWidth, viewport, zoom } from "./metrics.js";
+ import { appearance } from "./appearance.js";
++import { ROW_HEIGHT } from "./tree.js";
++
++// 树内容顶部相对面板顶部的逻辑高度：标题栏 42 + 搜索栏 42（py 6×2 + 输入框 30）。
++// 行表推算可能越过这里，命中测试要把被搜索栏盖住的假行排除。
++const TREE_TOP = 84;
+ 
+ export const inBounds = (point, bounds) => Boolean(point && bounds && point.x >= bounds.x && point.x <= bounds.x + bounds.width && point.y >= bounds.y && point.y <= bounds.y + bounds.height);
++// 拖动期间 overlay 拦下全部鼠标事件，文件树也不再滚动，所以用按下行的真实矩形
++// 加固定行高推算整张可见行表，作为落点命中测试的依据。
++export function draggedRows(panel, candidate, scale = zoom()) {
++  const rows = panel.rowModel || [], bounds = candidate.bounds;
++  if (!bounds || candidate.index < 0) return [];
++  return rows.flatMap((row, index) => row.path && !row.leaving && !row.missing
++    ? [{ key: row.key, path: row.path, kind: row.kind, root: row.root, y: bounds.y + (index - candidate.index) * ROW_HEIGHT * scale }] : []);
++}
++function dropRow(view, p) {
++  if (!inBounds(view.cursor, p.panelBounds) || !Array.isArray(p.rows)) return null;
++  const scale = zoom(), top = p.panelBounds.y + TREE_TOP * scale, height = ROW_HEIGHT * scale;
++  // 单根模式（Windows）的树里没有根行：拖到面板顶部（标题/搜索栏）落回该条目的根。
++  if (view.cursor.y < top) {
++    return p.target?.root ? { key: `root-${p.target.root}`, path: p.target.root, kind: "root", root: p.target.root, y: p.panelBounds.y } : null;
++  }
++  return p.rows.find(row => row.kind !== "file" && row.y + height > top && view.cursor.y >= row.y && view.cursor.y < row.y + height) || null;
++}
++export function movable(target, row) {
++  return Boolean(row && target.kind !== "root" && pathKey(row.path) !== pathKey(target.path)
++    && !(target.kind === "dir" && contains(target.path, row.path))
++    && pathKey(dirname(target.path)) !== pathKey(row.path));
++}
+ export function dragMove(panel, event, cx) {
+   const candidate = panel.dragCandidate, view = viewport();
+   if (!candidate || !view || !panel.panelBounds) return;
+   if (Math.hypot(event.position.x - candidate.start.x, event.position.y - candidate.start.y) < 6 * zoom()) return;
+   panel.dragCandidate = null; panel.suppressClick = true;
+   openOverlay({ mod: "files-plus", kind: "window", frame: "none", width: Math.ceil(view.width / zoom()), height: Math.ceil(view.height / zoom()), at: { x: 0, y: 0 },
+-    props: { role: "drag", target: candidate.target, panelBounds: panel.panelBounds, cursor: event.position } });
++    props: { role: "drag", target: candidate.target, panelBounds: panel.panelBounds, cursor: event.position, rows: draggedRows(panel, candidate) } });
+   cx.stop_propagation();
+ }
+ export function dropDrag(view, cx) {
+   if (view.busy) return;
+-  if (inBounds(view.cursor, props().panelBounds) || !view.targetEntry.active?.terminal) { closeOverlay(props().overlay); return; }
++  const p = props(), row = dropRow(view, p), target = p.target;
++  if (movable(target, row)) {
++    view.busy = true; cx.notify();
++    cx.spawn(async cx => {
++      try {
++        const path = await moveEntry(target, row.path);
++        closeOverlay(p.overlay);
++        notify({ title: `已移动到 ${basename(row.path)}`, body: basename(path) === basename(target.path) ? undefined : `同名冲突，已改名为 ${basename(path)}`, level: "success" });
++      } catch (error) { view.busy = false; view.error = error.message || String(error); cx.notify(); }
++    });
++    return;
++  }
++  if (inBounds(view.cursor, p.panelBounds) || !target.active?.terminal) { closeOverlay(props().overlay); return; }
+   view.busy = true; cx.notify();
+   cx.spawn(async cx => {
+-    try { await insertReference(view.targetEntry, cx); closeOverlay(props().overlay); }
++    try { await insertReference(target, cx); closeOverlay(props().overlay); }
+     catch (error) { view.busy = false; view.error = error.message || String(error); cx.notify(); }
+   });
+ }
  export function renderDrag(view, cx) {
    const p = props(), { colors: t, font } = appearance(), scale = zoom(), screen = viewport() || { width: 1000, height: 800 };
-   const outside = !inBounds(view.cursor, p.panelBounds), canDrop = outside && Boolean(view.targetEntry.active?.terminal);
+-  const outside = !inBounds(view.cursor, p.panelBounds), canDrop = outside && Boolean(view.targetEntry.active?.terminal);
 -  const name = view.error || basename(view.targetEntry.path), hint = canDrop ? "Click to add @" : "@";
-+  const name = view.error || basename(view.targetEntry.path), hint = canDrop ? "点击插入 @" : "@";
++  const outside = !inBounds(view.cursor, p.panelBounds), row = dropRow(view, p);
++  const moving = movable(p.target, row), rejected = Boolean(row) && !moving;
++  const canDrop = outside && Boolean(p.target.active?.terminal);
++  const name = view.error || basename(p.target.path);
++  const hint = view.error ? "@" : moving ? `移动到 ${basename(row.path)}` : rejected ? "不能移动到此处" : canDrop ? "点击插入 @" : "@";
    const height = 32;
    const width = Math.min(screen.width / scale - 16, Math.max(100, textWidth(name, 13, metrics()) + textWidth(hint, 12, metrics()) + 46));
    const x = Math.max(8, Math.min(view.cursor.x / scale + 12, screen.width / scale - width - 8));
+   const y = Math.max(8, Math.min(view.cursor.y / scale + 12, screen.height / scale - height - 8));
+   return div().id("files-drag").size_full().relative().track_focus(view.handle)
+-    .when(canDrop, el => el.cursor_copy()).when(outside && !canDrop, el => el.cursor_no_drop()).when(!outside, el => el.cursor_grabbing())
++    .when(moving || canDrop, el => el.cursor_copy()).when(rejected || (outside && !canDrop) || (!outside && !row), el => el.cursor_no_drop())
+     .on_mouse_move((event, cx) => { view.cursor = event.position; cx.notify(); })
+     .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+     .on_mouse_up("left", (event, cx) => { view.cursor = event.position; cx.stop_propagation(); dropDrag(view, cx); })
+     .on_click((event, cx) => { view.cursor = event.position; cx.stop_propagation(); dropDrag(view, cx); })
+     .on_mouse_down("right", (_event, cx) => { if (!view.busy) closeOverlay(p.overlay); cx.stop_propagation(); })
+     .on_key_down((event, cx) => { if (event.key === "escape" && !view.busy) { closeOverlay(p.overlay); cx.stop_propagation(); } })
+-    .child(h_flex().id("files-drag-pill").absolute().left(x).top(y).w(width).h(height).px(8).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(view.error ? t.ansi1 : canDrop ? t.accent : t.border).text_color(t.foreground).font_family(font).text_size(13)
+-      .child(svg(`mods/files-plus/${view.targetEntry.kind === "file" ? "file" : "folder"}.svg`).size(14).flex_none().text_color(t.muted))
++    .when(Boolean(row), el => el.child(div().id("files-drag-target").absolute().left(p.panelBounds.x / scale).top(row.y / scale).w(p.panelBounds.width / scale).h(ROW_HEIGHT)
++      .rounded(7).border_1().border_color(rejected ? t.ansi1 : t.accent)))
++    .child(h_flex().id("files-drag-pill").absolute().left(x).top(y).w(width).h(height).px(8).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(view.error || rejected ? t.ansi1 : moving || canDrop ? t.accent : t.border).text_color(t.foreground).font_family(font).text_size(13)
++      .child(svg(`mods/files-plus/${p.target.kind === "file" ? "file" : "folder"}.svg`).size(14).flex_none().text_color(t.muted))
+       .child(div().flex_1().min_w(0).truncate().child(name)).child(div().text_size(12).text_color(t.muted).child(hint)));
+ }
 --- a/main.js
 +++ b/main.js
 @@ -5,7 +5,7 @@
@@ -629,14 +785,14 @@
            const name = basename(result.path), showRoot = multiple || counts.get(fold(name)) > 1;
 --- a/tree.js
 +++ b/tree.js
-@@ -1,6 +1,30 @@
+@@ -1,8 +1,33 @@
 -import { View, div, svg } from "gpui-kit";
 +import { View, div, svg, image } from "gpui-kit";
  import { v_flex, h_flex } from "gpui-base";
 +import { settings } from "herdr";
 +import ICONS from "./icons.js";
  import { joinPath, label, shortPath } from "./roots.js";
-+
+ 
 +// Material Icon Theme 的匹配顺序与 VS Code 一致：路径规则优先于文件名，文件名优先于扩展名，
 +// 扩展名取最长匹配（spec.ts 先于 ts）。浅色主题先查主题自带的浅色表。
 +const bare = name => name.replace(/^__(.+)__$/, "$1").replace(/^[._-]/, "");
@@ -658,10 +814,13 @@
 +  for (let dot = name.indexOf("."); !id && dot !== -1; dot = name.indexOf(".", dot + 1)) id = lookup("fileExtensions", name.slice(dot + 1), dark);
 +  return `mods/files-plus/icons/${id ?? ICONS.file}.svg`;
 +}
- 
++
  export const CHUNK_SIZE = 100;
++export const ROW_HEIGHT = 28;
  export const FOLDER_MOTION = { duration: 250, easing: "ease-out" };
-@@ -24,7 +48,7 @@
+ 
+ export function retainClosingRows(previous, rows, closingKeys) {
+@@ -24,7 +49,7 @@
    const walk = (prefix, root, depth) => {
      if (depth > 40) return;
      const list = state.entries.get(prefix);
@@ -670,7 +829,7 @@
      for (const entry of list) {
        const path = joinPath(prefix, entry.name), open = state.folders.has(path);
        out.push({ key: path, id: `file-${path}`, path, root, depth, kind: entry.dir ? "dir" : "file", name: entry.name,
-@@ -35,13 +59,13 @@
+@@ -35,13 +60,13 @@
    if (state.workspace) for (const folder of state.rootInfo || state.workspace.folders) {
      const path = folder.path, open = state.folders.has(path), missing = folder.exists === false;
      out.push({ key: `root-${path}`, id: `root-${path}`, path, root: path, depth: 0, kind: "root", name: label(folder),
@@ -687,12 +846,12 @@
    return out;
  }
  
-@@ -66,13 +90,13 @@
+@@ -66,26 +91,33 @@
    }
    render() {
      const { rows, panel, look } = this.data;
 -    const { colors: t, font } = look, height = 28;
-+    const { colors: t, font } = look, height = 28, dark = settings().dark !== false;
++    const { colors: t, font } = look, height = ROW_HEIGHT, dark = settings().dark !== false;
      return v_flex().w_full().min_w(0).font_family(font).text_size(13).text_color(t.foreground).children(rows.map(row => {
        const entering = this.entering.has(row.key), hidden = entering || row.leaving;
        if (row.kind === "status") return h_flex().id(row.id).h(hidden ? 0 : height).min_h(0).flex_none().overflow_hidden().items_center().pl(8 + row.depth * 18).text_size(12).text_color(row.error ? t.ansi1 : t.muted)
@@ -703,7 +862,18 @@
        const folder = row.kind !== "file";
        return h_flex().id(row.id).w_full().min_w(0).h(hidden ? 0 : height).min_h(0).flex_none().overflow_hidden().pl(8 + row.depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_default().disabled(Boolean(row.leaving))
          .when(entering, el => el.on_size_change((_size, cx) => this.reveal(row.key, cx)))
-@@ -84,8 +108,9 @@
+         .opacity(hidden ? 0 : 1).transition("height", FOLDER_MOTION).transition("opacity", FOLDER_MOTION)
+         .when(row.selected, el => el.bg(t.selected)).when(!row.leaving, el => el.hover(s => s.bg(t.hover)))
+-        .on_mouse_down("left", (event) => { if (row.leaving) return; panel.suppressClick = false; panel.dragCandidate = { target: panel.target(row.path, row.kind, row.root), start: event.position }; })
++        .on_mouse_down("left", (event) => {
++          if (row.leaving) return;
++          panel.suppressClick = false;
++          // 记下按下行的矩形和序号：拖动时按固定行高推算整张可见行表，命中目标目录。
++          panel.dragCandidate = { target: panel.target(row.path, row.kind, row.root), start: event.position,
++            bounds: event.bounds, index: (panel.rowModel || []).findIndex(item => item.key === row.key) };
++        })
+         .on_click((_event, cx) => {
+           if (row.leaving || panel.suppressClick) { panel.suppressClick = false; cx.stop_propagation(); return; }
            if (!row.missing) panel.clickedRow = row;
          })
          .on_mouse_down("right", (event, cx) => { if (row.leaving) cx.stop_propagation(); else panel.menu(row.path, row.kind, row.root, event, cx); })
@@ -714,7 +884,7 @@
          .child(div().min_w(0).truncate().when(!row.detail, el => el.flex_1()).child(row.name))
          .when(Boolean(row.detail), el => el.child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(row.detail)))
          .when(Boolean(row.mark), el => el.child(div().text_size(12).text_color(row.mark === "A" ? t.ansi2 : row.mark === "D" || row.mark === "U" ? t.ansi1 : t.ansi3).child(row.mark)));
-@@ -100,6 +125,8 @@
+@@ -100,6 +132,8 @@
      const { chunks, panel, look } = this.data;
      return v_flex().id("files-tree").track_focus(panel.handle).w_full().min_w(0).flex_1().min_h(0).overflow_y_scrollbar().p(6)
        .on_mouse_down("right", (event, cx) => { if (!panel.workspace && panel.root) panel.menu(panel.root, "dir", panel.root, event, cx); })
@@ -732,7 +902,7 @@
 -import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, READ } from "./roots.js";
 -import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, menuLayout, menuItems } from "./actions.js";
 +import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, pathKey, READ } from "./roots.js";
-+import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
++import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, CHANGES, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
  import { appearance, sourceStyle } from "./appearance.js";
  import { visibleRows, retainClosingRows, TreeView, RowChunk, CHUNK_SIZE, FOLDER_MOTION } from "./tree.js";
  import { metrics, calibrationProbe, viewport, zoom, dialogLayout } from "./metrics.js";
@@ -804,8 +974,8 @@
 +
 +// Windows only: a folder and its first subfolders in one node call, as
 +// { relativePath: [[name, isDirectory], ...] }, so the next expand needs no wait.
-+export async function directoryTree(path) {
-+  const r = await exec("node", ["-e", TREE_SCRIPT, path, String(PER_FOLDER + 1), String(TREE_DEPTH), String(TREE_SPREAD)]);
++export async function directoryTree(path, depth = TREE_DEPTH) {
++  const r = await exec("node", ["-e", TREE_SCRIPT, path, String(PER_FOLDER + 1), String(depth), String(TREE_SPREAD)]);
 +  if (r.code !== 0) throw new Error(r.stderr || "无法列出此文件夹");
 +  const tree = JSON.parse(r.stdout || "{}");
 +  if (!tree || typeof tree !== "object" || Array.isArray(tree)) throw new Error("无法解析目录列表");
@@ -831,7 +1001,7 @@
 +    this.async = cx;
      this.entries = new Map(); this.folders = new Set(); this.pending = new Map(); this.watches = new Map(); this.marks = {};
 -    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map();
-+    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map();
++    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGES)?.at || 0;
      this.look = appearance();
      this.lookKey = JSON.stringify(this.look);
      this.treeView = cx.new(TreeView, { chunks: [], panel: this, look: this.look });
@@ -865,7 +1035,7 @@
      }
      run("pane.focus", { terminal: target.active.terminal });
    }
-@@ -260,24 +304,64 @@
+@@ -260,24 +304,65 @@
      });
    }
    current(context, loc = this.location()) { return this.context === context && (this.role === "preview" ? context !== null : loc.key === context); }
@@ -884,11 +1054,12 @@
      return removed || limited;
    }
 -  async loadFolder(path, context) {
-+  // Read this folder and its first subfolders in one node call. The folder's
-+  // own listing is returned; the subfolders wait in `prefetched` for their expand.
-+  async readTree(path) {
++  // Read this folder and, when expanding, its first subfolders in one node call.
++  // A refresh passes depth 1: only the folder itself is stale, and skipping the
++  // prefetch keeps deletes and moves visible in one process instead of nine.
++  async readTree(path, depth = TREE_DEPTH) {
 +    if (this.on || appWindow().platform !== "windows") return null;
-+    const tree = await directoryTree(path), root = tree[""];
++    const tree = await directoryTree(path, depth), root = tree[""];
 +    if (!Array.isArray(root)) return null;
 +    const at = Date.now();
 +    for (const [rel, rows] of Object.entries(tree)) {
@@ -919,7 +1090,7 @@
 +      // 会被 10 秒内的旧列表盖掉，且不会再有事件来纠正。
 +      let list = reusePrefetch ? this.takePrefetched(path) : null;
 +      if (!list) {
-+        list = await this.readTree(path).catch(() => null);
++        list = await this.readTree(path, reusePrefetch ? TREE_DEPTH : 1).catch(() => null);
 +        if (!this.current(context) || !this.folders.has(path)) return false;
 +      }
 +      if (!list) list = await directory(path, this.on);
@@ -933,41 +1104,130 @@
          for (const folder of [...this.folders]) if (contains(child, folder)) { this.folders.delete(folder); this.dropFolder(folder); }
        }
        this.limited = this.limits.size > 0;
-@@ -293,7 +377,7 @@
+@@ -293,8 +378,9 @@
      if (context !== this.context) {
        this.context = context; this.spaceId = loc.space; this.root = loc.cwd; this.on = loc.on; this.workspace = loc.entry;
        this.entries = new Map(); this.folders = new Set(loc.entry ? loc.entry.folders.map(f => f.path) : loc.cwd ? [loc.cwd] : []);
 -      this.pending = new Map(); this.marks = {}; this.rootInfo = null; this.stopWatches(); this.show(null); this.error = null; this.loading = null; this.watchError = null;
 +      this.pending = new Map(); this.marks = {}; this.rootInfo = null; this.stopWatches(); this.prefetched.clear(); this.show(null); this.error = null; this.loading = null; this.watchError = null;
        this.generation = {}; this.entryCount = 0; this.limits.clear(); this.gitCache.clear(); this.changedPaths = new Set(); this.changeTimer = false; this.gitTimer = null;
++      this.lastChangeAt = shared(CHANGES)?.at || 0;
        this.refreshAgain = null; this.treeVersion++; this.selectedFile = null; this.agentTarget = null;
        this.closingKeys = new Set(); this.exitTimer = null; this.fresh = new Set(); this.revealPath = null;
-@@ -318,6 +402,7 @@
+       this.manualWidthSpace = null; this.lastRequestedWidth = null; this.resizePending = null; this.fitSignature = null; this.fitCause = "user";
+@@ -302,6 +388,24 @@
+     if (changedContext || this.search.active && (!options.paths || options.paths.size || options.search)) this.search.refresh(cx);
+     this.watchConfig(loc.space, loc.entry?.file, cx);
+     if (this.loading === context) {
++      // 正在跑的全量刷新要读完所有已展开目录、再跑 git status；定向变更
++      // （删除、移动）不能排在它后面，否则界面要等 1-2 秒。受影响目录先单独
++      // 读一次，同时保留合并请求，让下一次完整刷新仍会覆盖这些目录。
++      if (options.paths?.size) {
++        const generation = this.generation, before = this.treeVersion, paths = [...options.paths];
++        cx.spawn(async cx => {
++          for (const raw of paths) {
++            // 变更方给的路径（dirname 统一成 /）和 folders 里的写法（根路径可能是
++            // 反斜杠）不一定相同，按归一后的键找回原写法，否则源目录会被跳过。
++            const path = [...this.folders].find(folder => pathKey(folder) === pathKey(raw));
++            if (!path || generation !== this.generation || !this.current(context)) continue;
++            try { await this.loadFolder(path, context, false); }
++            catch { if (generation === this.generation && this.dropFolder(path)) this.treeVersion++; }
++          }
++          if (generation !== this.generation || !this.current(context)) return;
++          if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
++        });
++      }
+       const queued = this.refreshAgain;
+       this.refreshAgain = !queued || !queued.paths || !options.paths ? { ...options, paths: undefined } : { ...options, paths: new Set([...queued.paths, ...options.paths]) };
+       return;
+@@ -318,15 +422,22 @@
          if (!same(roots, this.rootInfo)) this.treeVersion++;
          this.rootInfo = roots;
          this.syncWatches(cx);
 +        // Paid for by each expand; a prefetched folder is taken by loadFolder.
          // Drop entries for folders removed on disk so their budget can be reused.
++        // 变更方给的路径可能和 folders 里的写法不同（dirname 统一成 /，根路径可能是
++        // 反斜杠），按归一后的键找回原写法，否则源目录会被跳过、行要等兜底刷新才消失。
++        const canonical = new Map();
++        for (const folder of this.folders) canonical.set(pathKey(folder), folder);
          const queue = [...(options.paths || this.folders)], listing = queue.length > 0;
          let readError = null;
-@@ -326,7 +411,7 @@
-             const path = queue.shift(), root = rootOf(path, roots);
-             if (!this.folders.has(path)) continue;
+         await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+           while (queue.length && generation === this.generation) {
+-            const path = queue.shift(), root = rootOf(path, roots);
+-            if (!this.folders.has(path)) continue;
++            const path = canonical.get(pathKey(queue.shift())), root = path === undefined ? null : rootOf(path, roots);
++            if (path === undefined || !this.folders.has(path)) continue;
              if (!root || root.exists === false) { this.dropFolder(path); continue; }
 -            try { await this.loadFolder(path, context); }
-+            try { await this.loadFolder(path, context, !options.paths); }
++            // 预取只服务下一次展开（toggle）；刷新一律重新读取，否则删除/移动后
++            // 会拿 10 秒内的旧列表，行要等预取过期才消失。
++            try { await this.loadFolder(path, context, false); }
              catch (error) {
                if (generation !== this.generation) return;
                if (this.dropFolder(path)) this.treeVersion++;
-@@ -361,6 +446,7 @@
+@@ -335,6 +446,28 @@
+             }
+           }
+         }));
++        // 行数据先到就先画；git 状态标记和预取放后台。git status 可能慢，
++        // 不能让它拖住 loading 和排队中的定向刷新。
++        if (generation !== this.generation) return;
++        if (listing) this.error = readError;
++        if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
++        this.refreshGit(cx, generation, context, roots, loc);
++      } catch (error) { if (this.current(context) && generation === this.generation) this.error = error.message || String(error); }
++      finally {
++        if (generation === this.generation && this.loading === context) {
++          this.loading = null;
++          if (oldError !== this.error || oldLimited !== this.limited) this.treeVersion++;
++          if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
++          const again = this.refreshAgain; this.refreshAgain = null;
++          if (again && this.current(context)) this.refresh(cx, again);
++        }
++      }
++    });
++  }
++  // git 标记只是装饰。单独在后台算，刷新队列不再等 git status 完成。
++  refreshGit(cx, generation, context, roots, loc) {
++    cx.spawn(async cx => {
++      try {
+         const marks = {};
+         const tops = [...new Set(roots.map(f => f.top).filter(Boolean))];
+         for (const cwd of tops) {
+@@ -342,7 +475,7 @@
+           const remaining = cached ? 2000 - (Date.now() - cached.at) : 0;
+           if (remaining <= 0) {
+             const status = await exec("git", [...READ, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"], { cwd, on: loc.on }).catch(() => null);
+-            if (generation !== this.generation) return;
++            if (generation !== this.generation || !this.current(context)) return;
+             cached = { at: Date.now(), text: status?.code === 0 ? status.stdout : cached?.text || "" };
+             this.gitCache.set(cwd, cached);
+           } else if (!this.gitTimer) {
+@@ -359,19 +492,10 @@
+           }
+         }
          if (!this.current(context) || generation !== this.generation) return;
-         if (!same(this.marks, marks)) { this.marks = marks; this.treeVersion++; }
-         if (listing) this.error = readError;
+-        if (!same(this.marks, marks)) { this.marks = marks; this.treeVersion++; }
+-        if (listing) this.error = readError;
++        if (!same(this.marks, marks)) { this.marks = marks; this.treeVersion++; this.syncTree(cx); cx.notify(); }
 +        for (const root of roots) if (root.exists) this.prefetch(root.path, cx);
          if (this.file) this.show(this.file, cx);
-       } catch (error) { if (this.current(context) && generation === this.generation) this.error = error.message || String(error); }
-       finally {
-@@ -395,7 +481,7 @@
+-      } catch (error) { if (this.current(context) && generation === this.generation) this.error = error.message || String(error); }
+-      finally {
+-        if (generation === this.generation && this.loading === context) {
+-          this.loading = null;
+-          if (oldError !== this.error || oldLimited !== this.limited) this.treeVersion++;
+-          if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
+-          const again = this.refreshAgain; this.refreshAgain = null;
+-          if (again && this.current(context)) this.refresh(cx, again);
+-        }
+-      }
++      } catch {}
+     });
+   }
+   toggle(path, cx) {
+@@ -395,7 +519,7 @@
            let completed = false;
            try { completed = await this.loadFolder(path, context); }
            catch (error) { if (this.current(context)) { completed = true; this.error = error.message || String(error); } }
@@ -976,7 +1236,7 @@
          });
        }
      }
-@@ -408,17 +494,24 @@
+@@ -408,17 +532,24 @@
      const stack = props()?.previewStack, context = this.context, space = this.spaceId, on = this.on;
      const destination = options.temporary && stack ? "internal" : openLocation(shared(OPEN_LOCATION)), pane = focused()?.pane;
      const agent = this.agentTarget = this.target(path, "file", root);
@@ -1006,7 +1266,7 @@
          if (destination !== "internal") {
            const mod = editor ? "preview-plus" : "files-plus";
            const previewProps = { file: path, root, on, space, agent, ...(editor ? {} : { role: "preview" }) };
-@@ -427,13 +520,13 @@
+@@ -427,13 +558,13 @@
          } else if (editor) {
            const pinned = shared("preview-plus.pinned")?.[space];
            if (pinned && (pinned.file !== path || pinned.on !== on)) {
@@ -1022,7 +1282,7 @@
        }
        cx.notify();
      });
-@@ -456,12 +549,12 @@
+@@ -456,12 +587,12 @@
          if (text === null || text.includes("\0")) {
            changed = Boolean(this.code);
            this.code?.release(); this.code = null;
@@ -1038,7 +1298,7 @@
        finally { if (changed && this.previewRequest === request && this.current(context)) cx.notify(); }
      });
    }
-@@ -476,7 +569,22 @@
+@@ -476,7 +607,22 @@
      this.context = JSON.stringify([p.file, p.on]);
      this.on = p.on ?? null;
      this.show(p.file, cx);
@@ -1062,7 +1322,7 @@
    }
    renderPreview(cx) {
      const { colors: t, font } = appearance();
-@@ -486,7 +594,7 @@
+@@ -486,7 +632,7 @@
      return v_flex().id("file-viewer").size_full().min_w(0).min_h(0).bg(t.background).text_color(t.foreground).font_family(font).text_size(13)
        .child(div().h(42).px(14).flex().items_center().flex_none().border_b(0.5).border_color(t.border)
          .child(div().truncate().tooltip(this.file).font_semibold().child(basename(this.file))))
@@ -1071,7 +1331,7 @@
    }
    target(path, kind, root) { return captureTarget(this.spaceId, path, kind, root, this.on, this.rootInfo?.find(folder => folder.path === root)?.physical || root); }
    menu(path, kind, root, event, cx) {
-@@ -496,6 +604,25 @@
+@@ -496,6 +642,25 @@
      if (context) target.workspaceContext = context;
      const geometry = menuLayout(menuItems(target), "", metrics(), viewport(), event.position, zoom());
      openOverlay({ mod: "files-plus", kind: "popup", ...geometry, props: { role: "menu", target, geometry, pointer: event.position } });
@@ -1088,7 +1348,7 @@
 +        if (this.context !== context) return;
 +        if (copied.length) {
 +          if (!this.folders.has(dir)) this.toggle(dir, cx);
-+          changed();
++          changed([dir]);
 +          notify({ title: `已复制 ${copied.length} 项到 ${basename(dir)}`, level: "success" });
 +        }
 +        if (failed.length) notify({ title: `${failed.length} 项未复制`, body: failed.slice(0, 3).map(item => `${basename(item.from)}：${item.error}`).join("\n"), level: "warning" });
@@ -1097,7 +1357,7 @@
    }
    syncTree(cx, loc = this.location()) {
      const roots = this.rootInfo || this.workspace?.folders || [];
-@@ -531,7 +658,7 @@
+@@ -531,7 +696,7 @@
      if (lookChanged || chunks.length !== previous.length || chunks.some((chunk, i) => chunk !== previous[i])) this.treeView.set_props({ chunks: chunks.map(chunk => chunk.entity), panel: this, look });
      this.scheduleFit(cx, this.fitCause || "background"); this.fitCause = "background";
    }
@@ -1106,7 +1366,25 @@
    scheduleFit(cx, cause = "background") {
      const fit = props()?.fit;
      if (!fit?.node || this.file) return;
-@@ -596,22 +723,22 @@
+@@ -569,8 +734,15 @@
+     cx.timer.after(0, cx => {
+       this.syncPending = false;
+       const loc = this.location(), revision = shared(REVISION);
+-      if (loc.key !== this.context || this.revision !== revision) { this.revision = revision; this.refresh(cx); }
+-      else this.syncTree(cx, loc);
++      if (loc.key !== this.context) { this.revision = revision; this.refresh(cx); }
++      else if (this.revision !== revision) {
++        this.revision = revision;
++        // 变更方给出受影响目录时只重读这些目录；没有就退回全量。
++        const changes = shared(CHANGES), fresh = (changes?.at || 0) > this.lastChangeAt;
++        if (fresh) this.lastChangeAt = changes.at;
++        const paths = fresh && Array.isArray(changes.paths) && changes.paths.length ? new Set(changes.paths) : null;
++        this.refresh(cx, paths ? { paths } : {});
++      } else this.syncTree(cx, loc);
+       if (this.code && this.previewStyle !== JSON.stringify(sourceStyle())) { this.updatePreview(); cx.notify(); }
+     });
+   }
+@@ -596,22 +768,22 @@
        .on_mouse_move((event, cx) => dragMove(this, event, cx))
        .child(calibrationProbe(cx => { this.scheduleFit(cx); cx.notify(); }))
        .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().bg(t.background).border_b_1().border_color(t.border)
@@ -1133,7 +1411,7 @@
            .when(add, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)).active(s => s.bg(t.selected).text_color(t.foreground)).on_mouse_down("left", (_event, cx) => cx.stop_propagation())).on_click((_event, cx) => {
              if (!add) return;
              const root = entry?.folders[0]?.path || loc.terminalCwd || this.root;
-@@ -620,7 +747,7 @@
+@@ -620,7 +792,7 @@
              cx.stop_propagation();
            }).child(svg("mods/files-plus/plus.svg").size(14)))
          .when(Boolean(this.file), el => el.child(div().max_w(140).truncate().text_size(12).text_color(t.dim).tooltip(this.file).child(title)))
@@ -1142,7 +1420,7 @@
            .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
            .on_click((_event, cx) => {
              cx.stop_propagation();
-@@ -631,7 +758,7 @@
+@@ -631,7 +803,7 @@
        .when(!this.file, el => el.child(this.search.renderInput(t)).child(this.search.active ? this.search.renderResults(t) : this.treeView))
        .when(Boolean(this.file), el => el.child(v_flex().id("files-preview").flex_1().min_h(0)
          .child(this.code ? Editor.new(this.code).flex_1().min_h(0) : div().p(12).text_color(t.muted)

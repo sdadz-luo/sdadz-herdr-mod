@@ -27,6 +27,7 @@ function iconFile(path, dir, open, dark) {
 }
 
 export const CHUNK_SIZE = 100;
+export const ROW_HEIGHT = 28;
 export const FOLDER_MOTION = { duration: 250, easing: "ease-out" };
 
 export function retainClosingRows(previous, rows, closingKeys) {
@@ -90,7 +91,7 @@ export class RowChunk extends View {
   }
   render() {
     const { rows, panel, look } = this.data;
-    const { colors: t, font } = look, height = 28, dark = settings().dark !== false;
+    const { colors: t, font } = look, height = ROW_HEIGHT, dark = settings().dark !== false;
     return v_flex().w_full().min_w(0).font_family(font).text_size(13).text_color(t.foreground).children(rows.map(row => {
       const entering = this.entering.has(row.key), hidden = entering || row.leaving;
       if (row.kind === "status") return h_flex().id(row.id).h(hidden ? 0 : height).min_h(0).flex_none().overflow_hidden().items_center().pl(8 + row.depth * 18).text_size(12).text_color(row.error ? t.ansi1 : t.muted)
@@ -102,7 +103,13 @@ export class RowChunk extends View {
         .when(entering, el => el.on_size_change((_size, cx) => this.reveal(row.key, cx)))
         .opacity(hidden ? 0 : 1).transition("height", FOLDER_MOTION).transition("opacity", FOLDER_MOTION)
         .when(row.selected, el => el.bg(t.selected)).when(!row.leaving, el => el.hover(s => s.bg(t.hover)))
-        .on_mouse_down("left", (event) => { if (row.leaving) return; panel.suppressClick = false; panel.dragCandidate = { target: panel.target(row.path, row.kind, row.root), start: event.position }; })
+        .on_mouse_down("left", (event) => {
+          if (row.leaving) return;
+          panel.suppressClick = false;
+          // 记下按下行的矩形和序号：拖动时按固定行高推算整张可见行表，命中目标目录。
+          panel.dragCandidate = { target: panel.target(row.path, row.kind, row.root), start: event.position,
+            bounds: event.bounds, index: (panel.rowModel || []).findIndex(item => item.key === row.key) };
+        })
         .on_click((_event, cx) => {
           if (row.leaving || panel.suppressClick) { panel.suppressClick = false; cx.stop_propagation(); return; }
           if (!row.missing) panel.clickedRow = row;

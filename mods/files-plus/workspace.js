@@ -3,7 +3,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { spaces, panes, terminals, focused, exec, readTextFile, watchFolder, checking, nextCommand, window as appWindow, props, shared, setShared, run, openOverlay, layout, notify, pickFolder } from "herdr";
 import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, pathKey, READ } from "./roots.js";
-import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
+import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, CHANGES, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
 import { appearance, sourceStyle } from "./appearance.js";
 import { visibleRows, retainClosingRows, TreeView, RowChunk, CHUNK_SIZE, FOLDER_MOTION } from "./tree.js";
 import { metrics, calibrationProbe, viewport, zoom, dialogLayout } from "./metrics.js";
@@ -104,8 +104,8 @@ export async function directory(path, on, limit = PER_FOLDER) {
 
 // Windows only: a folder and its first subfolders in one node call, as
 // { relativePath: [[name, isDirectory], ...] }, so the next expand needs no wait.
-export async function directoryTree(path) {
-  const r = await exec("node", ["-e", TREE_SCRIPT, path, String(PER_FOLDER + 1), String(TREE_DEPTH), String(TREE_SPREAD)]);
+export async function directoryTree(path, depth = TREE_DEPTH) {
+  const r = await exec("node", ["-e", TREE_SCRIPT, path, String(PER_FOLDER + 1), String(depth), String(TREE_SPREAD)]);
   if (r.code !== 0) throw new Error(r.stderr || "无法列出此文件夹");
   const tree = JSON.parse(r.stdout || "{}");
   if (!tree || typeof tree !== "object" || Array.isArray(tree)) throw new Error("无法解析目录列表");
@@ -146,7 +146,7 @@ export class FilesPanel extends View {
     // 挂在行上的任务会中途取消，可能留下复制了一半的文件。
     this.async = cx;
     this.entries = new Map(); this.folders = new Set(); this.pending = new Map(); this.watches = new Map(); this.marks = {};
-    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map();
+    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGES)?.at || 0;
     this.look = appearance();
     this.lookKey = JSON.stringify(this.look);
     this.treeView = cx.new(TreeView, { chunks: [], panel: this, look: this.look });
@@ -318,11 +318,12 @@ export class FilesPanel extends View {
     this.prefetched.delete(path);
     return removed || limited;
   }
-  // Read this folder and its first subfolders in one node call. The folder's
-  // own listing is returned; the subfolders wait in `prefetched` for their expand.
-  async readTree(path) {
+  // Read this folder and, when expanding, its first subfolders in one node call.
+  // A refresh passes depth 1: only the folder itself is stale, and skipping the
+  // prefetch keeps deletes and moves visible in one process instead of nine.
+  async readTree(path, depth = TREE_DEPTH) {
     if (this.on || appWindow().platform !== "windows") return null;
-    const tree = await directoryTree(path), root = tree[""];
+    const tree = await directoryTree(path, depth), root = tree[""];
     if (!Array.isArray(root)) return null;
     const at = Date.now();
     for (const [rel, rows] of Object.entries(tree)) {
@@ -352,7 +353,7 @@ export class FilesPanel extends View {
       // 会被 10 秒内的旧列表盖掉，且不会再有事件来纠正。
       let list = reusePrefetch ? this.takePrefetched(path) : null;
       if (!list) {
-        list = await this.readTree(path).catch(() => null);
+        list = await this.readTree(path, reusePrefetch ? TREE_DEPTH : 1).catch(() => null);
         if (!this.current(context) || !this.folders.has(path)) return false;
       }
       if (!list) list = await directory(path, this.on);
@@ -379,6 +380,7 @@ export class FilesPanel extends View {
       this.entries = new Map(); this.folders = new Set(loc.entry ? loc.entry.folders.map(f => f.path) : loc.cwd ? [loc.cwd] : []);
       this.pending = new Map(); this.marks = {}; this.rootInfo = null; this.stopWatches(); this.prefetched.clear(); this.show(null); this.error = null; this.loading = null; this.watchError = null;
       this.generation = {}; this.entryCount = 0; this.limits.clear(); this.gitCache.clear(); this.changedPaths = new Set(); this.changeTimer = false; this.gitTimer = null;
+      this.lastChangeAt = shared(CHANGES)?.at || 0;
       this.refreshAgain = null; this.treeVersion++; this.selectedFile = null; this.agentTarget = null;
       this.closingKeys = new Set(); this.exitTimer = null; this.fresh = new Set(); this.revealPath = null;
       this.manualWidthSpace = null; this.lastRequestedWidth = null; this.resizePending = null; this.fitSignature = null; this.fitCause = "user";
@@ -386,6 +388,24 @@ export class FilesPanel extends View {
     if (changedContext || this.search.active && (!options.paths || options.paths.size || options.search)) this.search.refresh(cx);
     this.watchConfig(loc.space, loc.entry?.file, cx);
     if (this.loading === context) {
+      // 正在跑的全量刷新要读完所有已展开目录、再跑 git status；定向变更
+      // （删除、移动）不能排在它后面，否则界面要等 1-2 秒。受影响目录先单独
+      // 读一次，同时保留合并请求，让下一次完整刷新仍会覆盖这些目录。
+      if (options.paths?.size) {
+        const generation = this.generation, before = this.treeVersion, paths = [...options.paths];
+        cx.spawn(async cx => {
+          for (const raw of paths) {
+            // 变更方给的路径（dirname 统一成 /）和 folders 里的写法（根路径可能是
+            // 反斜杠）不一定相同，按归一后的键找回原写法，否则源目录会被跳过。
+            const path = [...this.folders].find(folder => pathKey(folder) === pathKey(raw));
+            if (!path || generation !== this.generation || !this.current(context)) continue;
+            try { await this.loadFolder(path, context, false); }
+            catch { if (generation === this.generation && this.dropFolder(path)) this.treeVersion++; }
+          }
+          if (generation !== this.generation || !this.current(context)) return;
+          if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
+        });
+      }
       const queued = this.refreshAgain;
       this.refreshAgain = !queued || !queued.paths || !options.paths ? { ...options, paths: undefined } : { ...options, paths: new Set([...queued.paths, ...options.paths]) };
       return;
@@ -404,14 +424,20 @@ export class FilesPanel extends View {
         this.syncWatches(cx);
         // Paid for by each expand; a prefetched folder is taken by loadFolder.
         // Drop entries for folders removed on disk so their budget can be reused.
+        // 变更方给的路径可能和 folders 里的写法不同（dirname 统一成 /，根路径可能是
+        // 反斜杠），按归一后的键找回原写法，否则源目录会被跳过、行要等兜底刷新才消失。
+        const canonical = new Map();
+        for (const folder of this.folders) canonical.set(pathKey(folder), folder);
         const queue = [...(options.paths || this.folders)], listing = queue.length > 0;
         let readError = null;
         await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
           while (queue.length && generation === this.generation) {
-            const path = queue.shift(), root = rootOf(path, roots);
-            if (!this.folders.has(path)) continue;
+            const path = canonical.get(pathKey(queue.shift())), root = path === undefined ? null : rootOf(path, roots);
+            if (path === undefined || !this.folders.has(path)) continue;
             if (!root || root.exists === false) { this.dropFolder(path); continue; }
-            try { await this.loadFolder(path, context, !options.paths); }
+            // 预取只服务下一次展开（toggle）；刷新一律重新读取，否则删除/移动后
+            // 会拿 10 秒内的旧列表，行要等预取过期才消失。
+            try { await this.loadFolder(path, context, false); }
             catch (error) {
               if (generation !== this.generation) return;
               if (this.dropFolder(path)) this.treeVersion++;
@@ -420,6 +446,28 @@ export class FilesPanel extends View {
             }
           }
         }));
+        // 行数据先到就先画；git 状态标记和预取放后台。git status 可能慢，
+        // 不能让它拖住 loading 和排队中的定向刷新。
+        if (generation !== this.generation) return;
+        if (listing) this.error = readError;
+        if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
+        this.refreshGit(cx, generation, context, roots, loc);
+      } catch (error) { if (this.current(context) && generation === this.generation) this.error = error.message || String(error); }
+      finally {
+        if (generation === this.generation && this.loading === context) {
+          this.loading = null;
+          if (oldError !== this.error || oldLimited !== this.limited) this.treeVersion++;
+          if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
+          const again = this.refreshAgain; this.refreshAgain = null;
+          if (again && this.current(context)) this.refresh(cx, again);
+        }
+      }
+    });
+  }
+  // git 标记只是装饰。单独在后台算，刷新队列不再等 git status 完成。
+  refreshGit(cx, generation, context, roots, loc) {
+    cx.spawn(async cx => {
+      try {
         const marks = {};
         const tops = [...new Set(roots.map(f => f.top).filter(Boolean))];
         for (const cwd of tops) {
@@ -427,7 +475,7 @@ export class FilesPanel extends View {
           const remaining = cached ? 2000 - (Date.now() - cached.at) : 0;
           if (remaining <= 0) {
             const status = await exec("git", [...READ, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"], { cwd, on: loc.on }).catch(() => null);
-            if (generation !== this.generation) return;
+            if (generation !== this.generation || !this.current(context)) return;
             cached = { at: Date.now(), text: status?.code === 0 ? status.stdout : cached?.text || "" };
             this.gitCache.set(cwd, cached);
           } else if (!this.gitTimer) {
@@ -444,20 +492,10 @@ export class FilesPanel extends View {
           }
         }
         if (!this.current(context) || generation !== this.generation) return;
-        if (!same(this.marks, marks)) { this.marks = marks; this.treeVersion++; }
-        if (listing) this.error = readError;
+        if (!same(this.marks, marks)) { this.marks = marks; this.treeVersion++; this.syncTree(cx); cx.notify(); }
         for (const root of roots) if (root.exists) this.prefetch(root.path, cx);
         if (this.file) this.show(this.file, cx);
-      } catch (error) { if (this.current(context) && generation === this.generation) this.error = error.message || String(error); }
-      finally {
-        if (generation === this.generation && this.loading === context) {
-          this.loading = null;
-          if (oldError !== this.error || oldLimited !== this.limited) this.treeVersion++;
-          if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
-          const again = this.refreshAgain; this.refreshAgain = null;
-          if (again && this.current(context)) this.refresh(cx, again);
-        }
-      }
+      } catch {}
     });
   }
   toggle(path, cx) {
@@ -617,7 +655,7 @@ export class FilesPanel extends View {
         if (this.context !== context) return;
         if (copied.length) {
           if (!this.folders.has(dir)) this.toggle(dir, cx);
-          changed();
+          changed([dir]);
           notify({ title: `已复制 ${copied.length} 项到 ${basename(dir)}`, level: "success" });
         }
         if (failed.length) notify({ title: `${failed.length} 项未复制`, body: failed.slice(0, 3).map(item => `${basename(item.from)}：${item.error}`).join("\n"), level: "warning" });
@@ -696,8 +734,15 @@ export class FilesPanel extends View {
     cx.timer.after(0, cx => {
       this.syncPending = false;
       const loc = this.location(), revision = shared(REVISION);
-      if (loc.key !== this.context || this.revision !== revision) { this.revision = revision; this.refresh(cx); }
-      else this.syncTree(cx, loc);
+      if (loc.key !== this.context) { this.revision = revision; this.refresh(cx); }
+      else if (this.revision !== revision) {
+        this.revision = revision;
+        // 变更方给出受影响目录时只重读这些目录；没有就退回全量。
+        const changes = shared(CHANGES), fresh = (changes?.at || 0) > this.lastChangeAt;
+        if (fresh) this.lastChangeAt = changes.at;
+        const paths = fresh && Array.isArray(changes.paths) && changes.paths.length ? new Set(changes.paths) : null;
+        this.refresh(cx, paths ? { paths } : {});
+      } else this.syncTree(cx, loc);
       if (this.code && this.previewStyle !== JSON.stringify(sourceStyle())) { this.updatePreview(); cx.notify(); }
     });
   }

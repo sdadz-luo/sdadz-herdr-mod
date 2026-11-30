@@ -15,7 +15,7 @@ export function menuLayout(items, statusText, metrics, viewport, pointer, zoom =
   return { width, height, ...(at ? { at } : {}) };
 }
 
-export const CLIPBOARD = "files-plus.clipboard", REVISION = "files-plus.revision";
+export const CLIPBOARD = "files-plus.clipboard", REVISION = "files-plus.revision", CHANGES = "files-plus.changes";
 const windows = on => !on && window().platform === "windows";
 const destination = target => target.kind === "file" ? dirname(target.path) : target.path;
 // explorer.exe 把请求转交给已运行的 shell 后自身非 0 退出，即使文件已打开，
@@ -159,7 +159,12 @@ export async function availablePath(dir, name, kind, on) {
   }
   throw new Error("此文件夹中没有可用的副本名称");
 }
-export function changed() { setShared(REVISION, (Number(shared(REVISION)) || 0) + 1); }
+// 受影响目录随 revision 一起交给面板，让它只重读这些目录而不是整棵树；
+// 空列表退回全量刷新（工作区根变化等）。
+export function changed(paths = []) {
+  setShared(REVISION, (Number(shared(REVISION)) || 0) + 1);
+  setShared(CHANGES, { at: Date.now(), paths: paths.filter(path => typeof path === "string" && path) });
+}
 
 export async function paste(target) {
   ensureTarget(target);
@@ -179,7 +184,7 @@ export async function paste(target) {
   if (windows(target.on)) {
     await powershell('param($src,$dst) if (Test-Path -LiteralPath $dst) { throw "目标已存在" }; Copy-Item -LiteralPath $src -Destination $dst -Recurse -ErrorAction Stop', [source.path, path]);
   } else await checked("cp", ["-R", "-P", "-n", source.path, path], target.on);
-  changed();
+  changed([dirname(source.path), dir]);
   return path;
 }
 
@@ -253,7 +258,7 @@ export async function createEntry(target, kind, name) {
     await powershell('param($p,$kind) if (Test-Path -LiteralPath $p) { throw "已存在同名条目" }; New-Item -Path $p -ItemType $kind -ErrorAction Stop | Out-Null', [path, kind === "file" ? "File" : "Directory"]);
   } else if (kind === "file") await shell('set -C; : > "$1"', [path], target.on);
   else await checked("mkdir", [path], target.on);
-  changed();
+  changed([destination(target)]);
   return path;
 }
 
@@ -265,7 +270,43 @@ export async function renameEntry(target, name) {
   if (await exists(path, target.on)) throw new Error("已存在同名条目");
   if (windows(target.on)) await powershell('param($p,$name) Rename-Item -LiteralPath $p -NewName $name -ErrorAction Stop', [target.path, name]);
   else await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
-  changed();
+  changed([dirname(target.path), target.path]);
+  return path;
+}
+
+// 一次进程内完成自动改名和移动，规则与 availablePath 一致：name copy、name copy 2。
+const moveScript = [
+  "const fs=require('fs'),path=require('path');",
+  "const src=process.argv[1],dir=process.argv[2];",
+  "let isDir;try{isDir=fs.statSync(src).isDirectory()}catch{process.exit(1)}",
+  "const leaf=path.basename(src),dot=isDir?-1:leaf.lastIndexOf('.');",
+  "const stem=dot>0?leaf.slice(0,dot):leaf,ext=dot>0?leaf.slice(dot):'';",
+  "let target=path.join(dir,leaf);",
+  "for(let n=1;fs.existsSync(target);n++)target=path.join(dir,stem+(n===1?' copy':' copy '+n)+ext);",
+  "fs.renameSync(src,target);process.stdout.write(target);",
+].join("");
+
+// 树内拖拽的移动。同名冲突按复制规则自动改名；跨卷或占用失败时回退 PowerShell。
+export async function moveEntry(target, dir) {
+  ensureTarget(target);
+  if (target.kind === "root") throw new Error("工作区根目录不能移动");
+  if (pathKey(dirname(target.path)) === pathKey(dir)) throw new Error("已在目标文件夹中");
+  if (target.kind === "dir" && contains(target.path, dir)) throw new Error("文件夹不能移动到自身或其子目录");
+  let path;
+  if (windows(target.on)) {
+    // 一次 node 调用完成存在检查、自动改名和移动：每步都用 PowerShell 会多出
+    // 两三次进程启动，单个文件移动要近一秒。只读、占用、跨卷等失败再回退。
+    const node = await exec("node", ["-e", moveScript, target.path, dir]).catch(() => null);
+    if (node?.code === 0 && node.stdout.trim()) path = node.stdout.trim();
+    else {
+      path = await availablePath(dir, basename(target.path), target.kind, target.on);
+      await powershell('param($src,$dst) Move-Item -LiteralPath $src -Destination $dst -ErrorAction Stop', [target.path, path]);
+    }
+  } else {
+    path = await availablePath(dir, basename(target.path), target.kind, target.on);
+    await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
+  }
+  changed([dirname(target.path), dir, target.path]);
   return path;
 }
 
@@ -277,9 +318,12 @@ export async function trashEntry(target) {
     await checked("mkdir", ["-p", trash], null);
     const path = await availablePath(trash, basename(target.path), target.kind, null);
     await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], null);
-  } else if (windows(target.on)) await powershell('param($p) Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop', [target.path]);
-  else await checked("rm", ["-rf", "--", target.path], target.on);
-  changed();
+  } else if (windows(target.on)) {
+    // node 启动比 PowerShell 快；只读属性、文件占用等失败再交给 Remove-Item -Force。
+    const node = await exec("node", ["-e", "require('fs').rmSync(process.argv[1], { recursive: true, force: true, maxRetries: 3 })", target.path]).catch(() => null);
+    if (!node || node.code !== 0) await powershell('param($p) Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop', [target.path]);
+  } else await checked("rm", ["-rf", "--", target.path], target.on);
+  changed([dirname(target.path), target.path]);
 }
 export async function reveal(target) {
   ensureTarget(target);
