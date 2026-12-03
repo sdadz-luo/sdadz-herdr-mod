@@ -16,4 +16,5 @@ export default class GitChanges extends View {
   }
 
   render(cx) { return this.part.render(cx); }
+  async close() { this.part.close?.(); }
 }

@@ -3,7 +3,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { spaces, panes, terminals, focused, exec, readTextFile, watchFolder, checking, nextCommand, window as appWindow, props, shared, setShared, run, openOverlay, layout, notify, pickFolder } from "herdr";
 import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, pathKey, prune, READ } from "./roots.js";
-import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, CHANGES, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
+import { captureTarget, captureWorkspaceContext, insertReference, installed, CHANGED, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
 import { appearance, sourceStyle } from "./appearance.js";
 import { visibleRows, retainClosingRows, TreeView, RowChunk, CHUNK_SIZE, FOLDER_MOTION } from "./tree.js";
 import { metrics, calibrationProbe, viewport, zoom, dialogLayout } from "./metrics.js";
@@ -187,14 +187,14 @@ export class FilesPanel extends View {
     // 挂在行上的任务会中途取消，可能留下复制了一半的文件。
     this.async = cx;
     this.entries = new Map(); this.folders = new Set(); this.pending = new Map(); this.watches = new Map(); this.marks = {};
-    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.rowRev = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGES)?.at || 0;
+    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.rowRev = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGED)?.at || 0;
     this.look = appearance();
     this.lookKey = JSON.stringify(this.look);
     this.treeView = cx.new(TreeView, { chunks: [], panel: this, look: this.look });
     this.search = new FileSearch(this, directory, cx, directoryMany);
     this.handle = cx.focus_handle();
     this.commands(cx);
-    this.revision = shared(REVISION);
+    this.revision = shared(CHANGED)?.rev || 0;
     if (checking()) return;
     this.refresh(cx);
     // Herdr 的 watchFolder 会静默失效（实测热重载过 mod 之后就不再回调），
@@ -433,7 +433,7 @@ export class FilesPanel extends View {
       this.entries = new Map(); this.folders = new Set(loc.entry ? loc.entry.folders.map(f => f.path) : loc.cwd ? [loc.cwd] : []);
       this.pending = new Map(); this.marks = {}; this.rootInfo = null; this.stopWatches(); this.prefetched.clear(); this.show(null); this.error = null; this.loading = null; this.watchError = null;
       this.generation = {}; this.entryCount = 0; this.limits.clear(); this.gitCache.clear(); this.changedPaths = new Set(); this.changeTimer = false; this.gitTimer = null;
-      this.lastChangeAt = shared(CHANGES)?.at || 0;
+      this.lastChangeAt = shared(CHANGED)?.at || 0;
       this.refreshAgain = null; this.treeVersion++; this.selectedFile = null; this.agentTarget = null;
       this.closingKeys = new Set(); this.exitTimer = null; this.fresh = new Set(); this.revealPath = null;
       this.manualWidthSpace = null; this.lastRequestedWidth = null; this.resizePending = null; this.fitSignature = null; this.fitCause = "user";
@@ -839,12 +839,12 @@ export class FilesPanel extends View {
     this.syncPending = true;
     cx.timer.after(0, cx => {
       this.syncPending = false;
-      const loc = this.location(), revision = shared(REVISION);
+      const loc = this.location(), changes = shared(CHANGED), revision = changes?.rev || 0;
       if (loc.key !== this.context) { this.revision = revision; this.refresh(cx); }
       else if (this.revision !== revision) {
         this.revision = revision;
         // 变更方给出受影响目录时只重读这些目录；没有就退回全量。
-        const changes = shared(CHANGES), fresh = (changes?.at || 0) > this.lastChangeAt;
+        const fresh = (changes?.at || 0) > this.lastChangeAt;
         if (fresh) this.lastChangeAt = changes.at;
         const paths = fresh && Array.isArray(changes.paths) && changes.paths.length ? new Set(changes.paths) : null;
         this.refresh(cx, paths ? { paths } : {});
@@ -857,7 +857,7 @@ export class FilesPanel extends View {
     this.scheduleFit(cx, "background", loc);
     const activeRoot = rootOf(loc.cwd, this.rootInfo || this.workspace?.folders || [])?.path;
     const look = appearance(), { colors: t, font } = look;
-    if (loc.key !== this.context || this.revision !== shared(REVISION) || activeRoot !== this.activeRoot || this.treeSignature !== JSON.stringify([this.treeVersion, activeRoot, look]) || this.code && this.previewStyle !== JSON.stringify(sourceStyle())) this.scheduleSync(cx);
+    if (loc.key !== this.context || this.revision !== (shared(CHANGED)?.rev || 0) || activeRoot !== this.activeRoot || this.treeSignature !== JSON.stringify([this.treeVersion, activeRoot, look]) || this.code && this.previewStyle !== JSON.stringify(sourceStyle())) this.scheduleSync(cx);
     const entry = workspaceOf(this.spaceId), roots = this.rootInfo || entry?.folders || [];
     const fileRoot = this.file ? rootOf(this.file, roots) : null;
     const add = Boolean(this.root || entry?.folders.length) && this.on === null && appWindow().platform !== "windows";

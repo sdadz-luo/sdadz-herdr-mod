@@ -70,6 +70,8 @@ export class Panel {
     cx.timer.every(60000, (cx) => { if (!this.on) this.refresh(cx); });
   }
 
+  close() { this.watched = null; this.watchTimer = null; this.pendingPaths = null; this.editor.release(); }
+
   // --- reading ----------------------------------------------------------------
 
   watch(root, cx) {

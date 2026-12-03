@@ -48,8 +48,12 @@
    : item.area === "commit" ? item.short : item.path.split("/").pop();
  export const getLayout = () => (shared("git-changes.layout") === "split" ? "split" : "unified");
  export const setLayout = (layout) => setShared("git-changes.layout", layout);
-@@ -85,7 +90,10 @@
-     this.rows = []; this.pairs = null; this.width = 300; this.offset = 0;
+@@ -82,10 +87,13 @@
+   init(cx) {
+     this.space = props().space;
+     this.listId = `gc-diff-${Math.random().toString(36).slice(2)}`;
+-    this.rows = []; this.pairs = null; this.width = 300; this.offset = 0;
++    this.rows = []; this.pairs = null; this.width = 300; this.offset = 0; this.add = 0; this.del = 0;
      this.sync(cx);
      // Picks arrive through shared state, which re-renders this copy; files change under it.
 -    cx.timer.every(10000, (cx) => this.reload(cx));
@@ -60,12 +64,16 @@
    }
  
    entry() { return (shared("git-changes.view") ?? {})[this.space]; }
-@@ -111,7 +119,7 @@
-     if (!e) { this.item = null; this.rows = []; this.pairs = null; return; }
+@@ -108,10 +116,10 @@
+     const id = e ? `${e.at}` : null;
+     if (id === this.seen) return;
+     this.seen = id;
+-    if (!e) { this.item = null; this.rows = []; this.pairs = null; return; }
++    if (!e) { this.item = null; this.rows = []; this.pairs = null; this.add = 0; this.del = 0; return; }
      if (!e.tab) cx.spawn(async () => this.claim());
      this.item = e.item; this.root = e.source.root; this.on = e.source.on ?? null;
 -    this.rows = []; this.pairs = null; this.offset = 0; this.error = null;
-+    this.rows = []; this.pairs = null; this.offset = 0; this.error = null; this.watchTimer = null;
++    this.rows = []; this.pairs = null; this.offset = 0; this.error = null; this.watchTimer = null; this.add = 0; this.del = 0;
      if (this.root !== this.watched && !this.on) this.watch(this.root, cx);
      this.reload(cx);
    }
@@ -93,7 +101,16 @@
      });
    }
  
-@@ -156,14 +177,14 @@
+@@ -141,6 +162,8 @@
+         const lines = await loadDiff(item, { root, on, hasHead: head.code === 0, untracked });
+         if (seen !== this.seen) return;
+         this.rows = G.diffRows(lines, { headers: item.area !== "file" }); this.pairs = null;
++        this.add = this.rows.reduce((n, r) => n + (r.kind === "+" ? 1 : 0), 0);
++        this.del = this.rows.reduce((n, r) => n + (r.kind === "-" ? 1 : 0), 0);
+         this.width = Math.max(300, ...this.rows.map((r) => r.text.length * 7 + 20)); this.error = null;
+       } catch (e) { if (seen === this.seen) this.error = String(e?.message ?? e); }
+       // A pick that came in meanwhile asked for another load (`again`), or changed `seen`: load it now.
+@@ -156,14 +179,14 @@
        .on_click((_e, cx) => { setLayout(id); cx.notify(); })
        .child(svg(icon(name)).size(13));
      return h_flex().p(2).gap(2).flex_none().rounded(7).border_1().border_color(t.border)
@@ -104,15 +121,16 @@
    }
  
    header(t, layout) {
-     const add = this.rows.filter((r) => r.kind === "+").length, del = this.rows.filter((r) => r.kind === "-").length;
+-    const add = this.rows.filter((r) => r.kind === "+").length, del = this.rows.filter((r) => r.kind === "-").length;
 -    const what = this.item.area === "commit" ? `Commit ${this.item.short} · ${this.item.author} · ${this.item.when}`
 -      : this.item.area === "stash" ? `Stash ${this.item.ref}` : "Working tree and index against HEAD";
++    const add = this.add, del = this.del;
 +    const what = this.item.area === "commit" ? `提交 ${this.item.short} · ${this.item.author} · ${this.item.when}`
 +      : this.item.area === "stash" ? `贮藏 ${this.item.ref}` : "工作区与索引对比 HEAD";
      return v_flex().flex_none().border_b(1).border_color(t.border)
        .child(h_flex().h(38).px(12).gap(8).items_center()
          .child(svg(icon(this.item.area === "commit" ? "commit" : this.item.area === "stash" ? "stash" : "file")).size(14).flex_none().text_color(t.muted))
-@@ -171,13 +192,13 @@
+@@ -171,13 +194,13 @@
          .when(add > 0, (e) => e.child(div().text_size(11.5).text_color(t.ansi2).child(`+${add}`)))
          .when(del > 0, (e) => e.child(div().text_size(11.5).text_color(t.ansi1).child(`−${del}`)))
          .child(this.toggle(t, layout))
@@ -128,7 +146,7 @@
    }
  
    unifiedRow({ kind, old, number, text }, t) {
-@@ -211,7 +232,7 @@
+@@ -211,7 +234,7 @@
      this.sync(cx);
      const t = theme(), layout = getLayout();
      const root = v_flex().id("git-changes-diff").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(12.5);
@@ -137,7 +155,7 @@
      if (layout === "split" && !this.pairs) this.pairs = G.splitRows(this.rows);
      const rows = layout === "split" ? this.pairs : this.rows;
      const heights = rows.map((r) => (r.kind === "f" ? HEAD : ROW));
-@@ -232,7 +253,7 @@
+@@ -232,7 +255,7 @@
        .child(Scrollbar.vertical(`${this.listId}-${layout}`).viewport_from_layout().absolute().inset_0());
      return root.child(this.header(t, layout))
        .when(layout === "split", (e) => e.child(h_flex().h(22).flex_none().items_center().border_b(1).border_color(t.border).text_size(11).text_color(t.muted)
@@ -300,6 +318,14 @@
          })
          .on_item_click((key, cx) => {
            const clicks = this.clicks ?? 1; this.clicks = 0;
+--- a/main.js
++++ b/main.js
+@@ -16,4 +16,5 @@
+   }
+ 
+   render(cx) { return this.part.render(cx); }
++  async close() { this.part.close?.(); }
+ }
 --- a/menu.js
 +++ b/menu.js
 @@ -25,7 +25,7 @@
@@ -331,19 +357,23 @@
      this.pickSeen = shared("git-changes.pick")?.at; this.seenChange = shared("git-graph.changed");
      this.handle = cx.focus_handle();
      this.editor = TextareaState.new({ placeholder: "" });
-@@ -64,7 +64,10 @@
+@@ -64,8 +64,13 @@
      this.editor.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
      this.editor.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
      this.refresh(cx);
 -    cx.timer.every(10000, (cx) => this.refresh(cx));
+-  }
 +    // The folder watch covers local edits; polling is the remote fallback and
 +    // a slow local safety net for a watch that died.
 +    cx.timer.every(10000, (cx) => { if (this.on) this.refresh(cx); });
 +    cx.timer.every(60000, (cx) => { if (!this.on) this.refresh(cx); });
-   }
++  }
++
++  close() { this.watched = null; this.watchTimer = null; this.pendingPaths = null; this.editor.release(); }
  
    // --- reading ----------------------------------------------------------------
-@@ -75,25 +78,42 @@
+ 
+@@ -75,25 +80,42 @@
      cx.spawn(async (cx) => {
        try {
          while (this.watched === root) {
@@ -392,7 +422,7 @@
      }
      if (this.loading || this.busy) { this.again = true; return; }
      if (!cwd) return;
-@@ -102,7 +122,7 @@
+@@ -102,7 +124,7 @@
        try {
          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
          if (key() !== context) return;
@@ -401,7 +431,7 @@
          const root = top.stdout.trim(), git = (args) => exec("git", [...G.READ, ...args], { cwd: root, on });
          const status = await git(G.STATUS);
          if (status.code !== 0) throw new Error(G.gitError(status));
-@@ -113,7 +133,13 @@
+@@ -113,7 +135,13 @@
            hasHead ? git(G.historyArgs({ all: false, limit: 1 })) : null]);
          if (key() !== context) return;
          // The graph is read only while it shows; switching to it reads it.
@@ -416,7 +446,7 @@
          if (key() !== context) return;
          const numstat = G.parseNumstat(...stats.filter((r) => r.code === 0).map((r) => r.stdout));
          this.entries = s.entries.slice(0, G.LIMIT).map((e) => ({ ...e, area: "file", add: 0, del: 0, ...(numstat[e.path] ?? {}) }));
-@@ -169,8 +195,8 @@
+@@ -169,8 +197,8 @@
          if (done) notify({ title: done, level: "success", timeout: 3000 });
        } catch (e) {
          const message = String(e?.message ?? e);
@@ -427,7 +457,7 @@
        } finally {
          this.busy = null;
          setShared("git-graph.changed", Date.now());
-@@ -197,32 +223,32 @@
+@@ -197,32 +225,32 @@
        if (p.error) return this.fail(cx, p.error);
        cmds = [...cmds, ...p.cmds];
      }
@@ -468,7 +498,7 @@
        after: () => { if (!this.message.trim()) { this.message = subject; this.editor.set_value(subject); } } });
    }
  
-@@ -246,7 +272,7 @@
+@@ -246,7 +274,7 @@
      const paths = list.map((e) => e.path);
      if (!paths.length) return;
      const all = list.every((e) => e.staged === "all");
@@ -477,7 +507,7 @@
    }
  
    setListMode(mode, cx) { this.listMode = mode; localStorage.setItem("list", mode); cx.notify(); }
-@@ -298,23 +324,23 @@
+@@ -298,23 +326,23 @@
    fileMenu(e, cx) {
      const staged = e.staged === "all";
      this.menu([
@@ -513,7 +543,7 @@
      ], cx);
    }
  
-@@ -323,57 +349,57 @@
+@@ -323,57 +351,57 @@
      const refs = c.refs ?? [], local = refs.filter((r) => r.kind === "branch" && r.name !== current);
      const remote = refs.filter((r) => r.kind === "remote" && !refs.some((b) => b.kind === "branch" && r.name.endsWith(`/${b.name}`)));
      this.menu([
@@ -604,7 +634,7 @@
      ], cx);
    }
  
-@@ -384,9 +410,9 @@
+@@ -384,9 +412,9 @@
        const r = await exec("git", [...G.READ, ...G.BRANCHES], { cwd: root, on });
        const names = r.code === 0 ? r.stdout.split("\n").filter(Boolean) : [];
        this.menu([
@@ -616,7 +646,7 @@
        ], cx, 280);
      });
    }
-@@ -402,7 +428,7 @@
+@@ -402,7 +430,7 @@
        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
        .on_click((_e, cx) => { cx.stop_propagation(); if (!disabled) onClick(cx); })
        .child(svg(icon(name)).size(13).flex_none())
@@ -625,7 +655,7 @@
    }
  
    // Connected icon toggles: one cell per choice, the chosen one highlighted.
-@@ -451,34 +477,32 @@
+@@ -451,34 +479,32 @@
        .child(div().min_w(18).px(4).rounded(4).bg(t.raised).text_size(10.5).text_color(t.muted).text_center().child(String(list.length)));
    }
  
@@ -667,7 +697,7 @@
      return h_flex().id(`folder-${key}`).h(ROW).flex_none().pl(8 + row.depth * 14).pr(6).gap(6).items_center().rounded(6).cursor_pointer()
        .hover((s) => s.bg(t.hover)).tooltip(row.path)
        .on_click((_e, cx) => this.fold(key, cx))
-@@ -489,27 +513,29 @@
+@@ -489,27 +515,29 @@
        .when(!open, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(String(row.files))));
    }
  
@@ -710,7 +740,7 @@
    }
  
    // A row of the graph picked: the uncommitted row shows every change.
-@@ -527,18 +553,39 @@
+@@ -527,18 +555,39 @@
  
    changesList(t) {
      const out = [], conflicts = [], tracked = [], untracked = [];
@@ -755,7 +785,7 @@
      }
      return { out };
    }
-@@ -548,8 +595,8 @@
+@@ -548,8 +597,8 @@
        .text_color(this.tab === id ? t.foreground : t.muted).when(this.tab === id, (e) => e.border_b(2).border_color(t.accent)).hover((s) => s.text_color(t.foreground))
        .on_click((_e, cx) => this.setTab(id, cx)).child(label);
      return h_flex().h(34).flex_none().border_b(1).border_color(t.border)
@@ -766,7 +796,7 @@
    }
  
    toolbar(t) {
-@@ -562,37 +609,37 @@
+@@ -562,37 +611,37 @@
          .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { if (!on) { h.setAll(all); this.refresh(cx); cx.notify(); } }).child(text);
        return h_flex().h(32).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
          .child(h_flex().p(2).gap(2).rounded(7).border_1().border_color(t.border)
@@ -817,7 +847,7 @@
          onClick: (cx) => this.remote(cx, action.type), onMenu: (cx) => this.remoteMenu(cx),
        })));
    }
-@@ -602,7 +649,7 @@
+@@ -602,7 +651,7 @@
      return div().id("commit-editor").relative().mx(10).min_h(70).px(10).py(8).rounded(8).border_1().border_color(this.typing ? t.accent : t.border).bg(t.background).cursor_text()
        .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.editor.focus(); })
        .when(!this.message, (e) => e.child(div().absolute().top(8).left(10).right(10).truncate().text_size(12).text_color(t.dim)
@@ -826,7 +856,7 @@
        .child(Textarea.new(this.editor).w_full().text_size(12).text_color(t.foreground).font_family("JetBrains Mono"));
    }
  
-@@ -610,13 +657,13 @@
+@@ -610,13 +659,13 @@
      const busy = Boolean(this.busy) || this.loading, mode = this.mode();
      const hasMessage = Boolean(this.message.trim() || this.suggestion());
      const canCommit = !busy && (this.amend ? Boolean(this.last) : hasMessage && (mode === "staged" || mode === "tracked"));
@@ -844,7 +874,7 @@
          .child(div().flex_1())
          .child(this.split("commit", label, t, { primary: true, enabled: canCommit, tip, onClick: (cx) => this.commit(cx, false), onMenu: (cx) => this.commitOptions(cx) })));
    }
-@@ -625,7 +672,7 @@
+@@ -625,7 +674,7 @@
    copyHash(c, cx) {
      cx.write_to_clipboard(c.hash);
      this.copied = c.hash;
@@ -853,7 +883,7 @@
      cx.timer.after(1500, (cx) => { if (this.copied === c.hash) { this.copied = null; cx.notify(); } });
      cx.notify();
    }
-@@ -634,7 +681,7 @@
+@@ -634,7 +683,7 @@
      const done = this.copied === c.hash;
      return h_flex().id(`hash-${c.hash}`).flex_none().h(20).px(5).gap(4).items_center().rounded(5).cursor_pointer()
        .font_family(settings().font_family ?? "JetBrains Mono").text_size(11).text_color(done ? t.ansi2 : t.dim)
@@ -862,7 +892,7 @@
        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
        .on_click((_e, cx) => { cx.stop_propagation(); this.copyHash(c, cx); })
        .child(c.short)
-@@ -648,8 +695,8 @@
+@@ -648,8 +697,8 @@
        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.commitMenu(c, cx); })
        .child(this.hashChip(c, t))
        .child(div().flex_1().min_w(0).truncate().text_color(this.isShown(c) ? t.accent : t.muted).child(c.subject))
@@ -873,7 +903,7 @@
    }
  
    render(cx) {
-@@ -662,7 +709,7 @@
+@@ -662,7 +711,7 @@
      const list = !history && this.root ? this.changesList(t).out : [];
      const graph = history && (this.history.commits.length
        ? this.historyView(t)
@@ -882,7 +912,7 @@
      return v_flex().id("git-changes").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
        .on_size_change((size, cx) => {
          const width = Math.round(size.width / (settings().zoom ?? 1));
-@@ -679,9 +726,9 @@
+@@ -679,9 +728,9 @@
        .when(history, (e) => e.child(v_flex().flex_1().min_h(0).child(graph)))
        .when(!history, (e) => e.child(v_flex().id("git-changes-list").flex_1().min_h(0).overflow_y_scrollbar().p(6)
          .children(list)

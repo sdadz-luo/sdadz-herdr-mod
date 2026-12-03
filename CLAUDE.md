@@ -164,6 +164,11 @@ git 自身的原始输出、分支名、路径、哈希保持原样。汉化后�
 - 目录读取批量走 `node`：files-plus 的搜索（`directoryMany`，每批 8 个）
   和兜底刷新（每批 64 个）一次进程读多个目录；PowerShell 只作回退。
   不要在循环里逐目录 `exec`。
+- Windows 文件的新建、重命名、存在检查和可用文件名也走 `node` 单进程；
+  PowerShell 只处理权限/占用这类失败回退。
+- 文件操作后只调用一次 `changed()`：它写一个 `files-plus.changed`
+  （`rev`/`at`/`paths`），不要拆回两个 shared 键，否则每次操作触发两轮
+  全局重渲染。
 - 文件树分块按首行 key 粘滞（`syncTree`）：展开/收起只重建受影响的块，
   下方 chunk 复用同一实体和内容。不要改回按固定行号切片。
 - 展开命中预取时在 `toggle` 里同步 `applyListing`，展开只画一次；
@@ -177,7 +182,8 @@ git 自身的原始输出、分支名、路径、哈希保持原样。汉化后�
   工作区文件事件不重读 `git log`，History 的未提交计数用
   `updateChanges` 原地更新。
 - preview-plus 的 Markdown 在源码模式不 stage；内嵌图片走会话缓存，
-  watch 命中时按后缀失效；`imageLimiter` 是模块级的，不要按文档新建。
+  watch 命中时按后缀失效；解析结果按文本缓存（主题切换不重扫）；
+  `imageLimiter` 是模块级的，不要按文档新建。
 - 草稿写入必须去抖（400ms），关闭时同步落盘。
 - 定时器只作 `watchFolder` 失效的兜底（files-plus 10 秒、
   git-changes 60 秒）；不要删除，也不要在每帧 render 里做清理或

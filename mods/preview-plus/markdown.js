@@ -75,11 +75,18 @@ function limiter(max) {
 const imageLimiter = limiter(4);
 
 // `cache` maps `${on}\0${file}` to a pending or resolved loadMedia(), so a
-// theme change reuses images already read in this session.
-export async function stageMarkdown(text, target, look, cache = null) {
+// theme change reuses images already read in this session. `parsed` caches the
+// structure and image references for `text`: a theme change only re-renders
+// diagrams, it does not walk the document again.
+export async function stageMarkdown(text, target, look, cache = null, parsed = null) {
   const blocks = [], files = new Set(), staged = new Map();
-  const { headings, diagrams } = markdownStructure(text);
-  const images = imageReferences(text);
+  let headings, diagrams, images;
+  if (parsed?.text === text) ({ headings, diagrams, images } = parsed);
+  else {
+    ({ headings, diagrams } = markdownStructure(text));
+    images = imageReferences(text);
+    if (parsed) { parsed.text = text; parsed.headings = headings; parsed.diagrams = diagrams; parsed.images = images; }
+  }
   const events = [
     ...headings.map(heading => ({ start: heading.start, end: heading.start, heading })),
     ...diagrams.map(value => ({ ...value, diagram: true })),

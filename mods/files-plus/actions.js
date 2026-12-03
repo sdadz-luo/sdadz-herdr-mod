@@ -15,7 +15,7 @@ export function menuLayout(items, statusText, metrics, viewport, pointer, zoom =
   return { width, height, ...(at ? { at } : {}) };
 }
 
-export const CLIPBOARD = "files-plus.clipboard", REVISION = "files-plus.revision", CHANGES = "files-plus.changes";
+export const CLIPBOARD = "files-plus.clipboard", CHANGED = "files-plus.changed";
 const windows = on => !on && window().platform === "windows";
 const destination = target => target.kind === "file" ? dirname(target.path) : target.path;
 // explorer.exe 把请求转交给已运行的 shell 后自身非 0 退出，即使文件已打开，
@@ -140,8 +140,35 @@ export function validateName(name) {
   if (!name.trim() || name === "." || name === ".." || /[/\\\x00-\x1f\x7f]/.test(name)) throw new Error("名称不能包含路径分隔符或控制字符");
   return name;
 }
+// Windows 本地优先走 node：一次进程约 70ms，PowerShell 约 350ms。退出码 3
+// 表示目标已存在，其余失败回退 PowerShell（权限、占用等交给它报错或重试）。
+const EXISTS_SCRIPT = "const fs=require('fs');try{fs.lstatSync(process.argv[1]);process.exit(0)}catch(e){process.exit(e.code==='ENOENT'||e.code==='ENOTDIR'?1:2)}";
+const AVAILABLE_SCRIPT = [
+  "const fs=require('fs'),path=require('path');",
+  "const dir=process.argv[1],name=process.argv[2],isDir=process.argv[3]==='dir';",
+  "const taken=p=>{try{fs.lstatSync(p);return true}catch(e){return !(e.code==='ENOENT'||e.code==='ENOTDIR')}};",
+  "const dot=isDir?-1:name.lastIndexOf('.'),stem=dot>0?name.slice(0,dot):name,ext=dot>0?name.slice(dot):'';",
+  "let target=path.join(dir,name);",
+  "for(let n=1;taken(target);n++)target=path.join(dir,stem+(n===1?' copy':' copy '+n)+ext);",
+  "process.stdout.write(target);",
+].join("");
+const CREATE_SCRIPT = [
+  "const fs=require('fs');",
+  "const p=process.argv[1],kind=process.argv[2];",
+  "try{fs.statSync(p);process.exit(3)}catch(e){if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')process.exit(2)}",
+  "try{if(kind==='dir')fs.mkdirSync(p);else fs.writeFileSync(p,'',{flag:'wx'})}catch(e){if(e.code==='EEXIST')process.exit(3);throw e}",
+].join("");
+const RENAME_SCRIPT = [
+  "const fs=require('fs');",
+  "const src=process.argv[1],dst=process.argv[2];",
+  "try{fs.statSync(dst);process.exit(3)}catch(e){if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')process.exit(2)}",
+  "fs.renameSync(src,dst);",
+].join("");
 export async function exists(path, on) {
   if (windows(on)) {
+    const node = await exec("node", ["-e", EXISTS_SCRIPT, path]).catch(() => null);
+    if (node?.code === 0) return true;
+    if (node?.code === 1) return false;
     const result = await powershell('param($p) if (Test-Path -LiteralPath $p) { "yes" }', [path]);
     return result.stdout.trim() === "yes";
   }
@@ -150,6 +177,10 @@ export async function exists(path, on) {
   return result.code === 0;
 }
 export async function availablePath(dir, name, kind, on) {
+  if (windows(on)) {
+    const node = await exec("node", ["-e", AVAILABLE_SCRIPT, dir, name, kind]).catch(() => null);
+    if (node?.code === 0 && node.stdout.trim()) return node.stdout.trim();
+  }
   const dot = kind === "file" ? name.lastIndexOf(".") : -1;
   const stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : "";
   for (let n = 0; n < 10000; n++) {
@@ -160,10 +191,14 @@ export async function availablePath(dir, name, kind, on) {
   throw new Error("此文件夹中没有可用的副本名称");
 }
 // 受影响目录随 revision 一起交给面板，让它只重读这些目录而不是整棵树；
-// 空列表退回全量刷新（工作区根变化等）。
+// 空列表退回全量刷新（工作区根变化等）。一次 setShared 只触发一轮重渲染。
 export function changed(paths = []) {
-  setShared(REVISION, (Number(shared(REVISION)) || 0) + 1);
-  setShared(CHANGES, { at: Date.now(), paths: paths.filter(path => typeof path === "string" && path) });
+  const previous = shared(CHANGED);
+  setShared(CHANGED, {
+    rev: (Number(previous?.rev) || 0) + 1,
+    at: Date.now(),
+    paths: paths.filter(path => typeof path === "string" && path),
+  });
 }
 
 export async function paste(target) {
@@ -252,13 +287,17 @@ export async function copyDropped(paths, dir, on) {
 
 export async function createEntry(target, kind, name) {
   ensureTarget(target); validateName(name);
-  const path = joinPath(destination(target), name);
-  if (await exists(path, target.on)) throw new Error("已存在同名条目");
+  const dir = destination(target), path = joinPath(dir, name);
   if (windows(target.on)) {
-    await powershell('param($p,$kind) if (Test-Path -LiteralPath $p) { throw "已存在同名条目" }; New-Item -Path $p -ItemType $kind -ErrorAction Stop | Out-Null', [path, kind === "file" ? "File" : "Directory"]);
-  } else if (kind === "file") await shell('set -C; : > "$1"', [path], target.on);
-  else await checked("mkdir", [path], target.on);
-  changed([destination(target)]);
+    const node = await exec("node", ["-e", CREATE_SCRIPT, path, kind]).catch(() => null);
+    if (node?.code === 3) throw new Error("已存在同名条目");
+    if (node?.code !== 0) await powershell('param($p,$kind) if (Test-Path -LiteralPath $p) { throw "已存在同名条目" }; New-Item -Path $p -ItemType $kind -ErrorAction Stop | Out-Null', [path, kind === "file" ? "File" : "Directory"]);
+  } else {
+    if (await exists(path, target.on)) throw new Error("已存在同名条目");
+    if (kind === "file") await shell('set -C; : > "$1"', [path], target.on);
+    else await checked("mkdir", [path], target.on);
+  }
+  changed([dir]);
   return path;
 }
 
@@ -266,11 +305,16 @@ export async function renameEntry(target, name) {
   ensureTarget(target); validateName(name);
   if (target.kind === "root") throw new Error("工作区根目录不能在此重命名");
   if (name === basename(target.path)) return target.path;
-  const path = joinPath(dirname(target.path), name);
-  if (await exists(path, target.on)) throw new Error("已存在同名条目");
-  if (windows(target.on)) await powershell('param($p,$name) Rename-Item -LiteralPath $p -NewName $name -ErrorAction Stop', [target.path, name]);
-  else await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
-  changed([dirname(target.path), target.path]);
+  const dir = dirname(target.path), path = joinPath(dir, name);
+  if (windows(target.on)) {
+    const node = await exec("node", ["-e", RENAME_SCRIPT, target.path, path]).catch(() => null);
+    if (node?.code === 3) throw new Error("已存在同名条目");
+    if (node?.code !== 0) await powershell('param($p,$name) Rename-Item -LiteralPath $p -NewName $name -ErrorAction Stop', [target.path, name]);
+  } else {
+    if (await exists(path, target.on)) throw new Error("已存在同名条目");
+    await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
+  }
+  changed([dir, target.path]);
   return path;
 }
 

@@ -47,11 +47,12 @@
    return div().id(id).h(icon ? 26 : 28).when(Boolean(icon), el => el.w(26)).when(!icon, el => el.px(8))
      .flex_none().flex().items_center().justify_center().rounded(6).text_size(12)
      .role("button").accessibility_label(title).disabled(!enabled).cursor_default()
-@@ -57,16 +74,17 @@
+@@ -57,16 +74,18 @@
  export default class PreviewPlus extends View {
    init(_props, cx) {
      this.documents = new Map();
 +    this.mediaCache = new Map();
++    this.markdownParsed = { text: null };
      this.wrap = localStorage.getItem("preview-plus.wrap") === "true";
      try {
        for (const draft of JSON.parse(localStorage.getItem("preview-plus.drafts") || "[]")) {
@@ -68,7 +69,7 @@
      this.viewport = { width: 400, height: 500 }; this.zoom = null; this.page = 1; this.total = 0;
      this.pan = { x: 0, y: 0 };
      this.zoomInput = InputState.new({ value: "" });
-@@ -74,9 +92,9 @@
+@@ -74,9 +93,9 @@
      this.zoomInput.on("change", (_event, cx) => { if (this.zoomEditing) { this.zoomDirty = true; cx.notify(); } });
      this.zoomInput.on("submit", (_event, cx) => this.applyZoomInput(cx));
      this.zoomInput.on("blur", (_event, cx) => { this.zoomEditing = false; this.applyZoomInput(cx); });
@@ -80,7 +81,18 @@
      this.findInput.on("change", (_event, cx) => {
        if (this.navigation === "find" && this.sourceReady()) { this.updateFind(true); cx.notify(); }
      });
-@@ -157,9 +175,9 @@
+@@ -104,7 +123,9 @@
+     });
+     // Only remote directory listings need a bounded refresh timer; live app data does not.
+     cx.timer.every(10000, cx => { if (this.selected?.on) this.poll(cx); else if (this.tree?.location.on && !this.selected) this.tree.refresh(cx); });
+-    cx.timer.every(60000, cx => { if (this.selected && !this.selected.on) this.poll(cx); else this.tree?.refresh(cx); });
++    cx.timer.every(60000, cx => { if (!this.selected) this.tree?.refresh(cx); });
++    // 本地媒体由 watch 驱动；5 分钟只作 watch 失效后的兜底，避免每分钟起 Python。
++    cx.timer.every(300000, cx => { if (this.selected && !this.selected.on) this.poll(cx); });
+   }
+ 
+   sync(cx) {
+@@ -157,9 +178,9 @@
    }
  
    updateEditor() {
@@ -92,7 +104,7 @@
      code.on("change", (_event, cx) => this.editorChanged(code, cx));
      this.codeStyle = JSON.stringify(style);
      if (this.navigation === "find") this.updateFind(false);
-@@ -170,7 +188,18 @@
+@@ -170,7 +191,18 @@
      this.text = this.document.text = code.value(); this.confirmDiscard = false;
      if (this.navigation === "find") this.updateFind(false);
      if (this.dirty()) this.pin();
@@ -112,7 +124,7 @@
    }
  
    dirty(doc = this.document) { return Boolean(doc && doc.text !== doc.base); }
-@@ -188,7 +217,7 @@
+@@ -188,7 +220,7 @@
    togglePin(cx) {
      if (!this.selected || this.owner.mode !== "paired") return;
      if (!this.pinned()) this.pin();
@@ -121,7 +133,7 @@
      else {
        const incoming = shared("preview-plus.target") || {};
        setShared("preview-plus.target", { ...incoming, [this.owner.spaceId]: { ...incoming[this.owner.spaceId], ...this.selected } });
-@@ -204,19 +233,20 @@
+@@ -204,19 +236,20 @@
      const machine = terminal?.includes("/") ? terminal.split("/")[0] : null;
      if (!terminal || machine !== agent.on || !spaces().some(space => space.id === agent.space && space.machine === agent.on)
        || !terminals().some(terminal => terminal.address === agent.active.terminal && terminal.state === "live")) {
@@ -145,7 +157,7 @@
    }
  
    setSource(source, cx) {
-@@ -273,7 +303,7 @@
+@@ -273,7 +306,7 @@
      if (!position.opening && (focus?.space !== position.space || focus?.tab !== position.tab)) {
        this.takePosition(); return;
      }
@@ -154,7 +166,7 @@
      this.takePosition();
      cx.notify();
    }
-@@ -341,6 +371,7 @@
+@@ -341,6 +374,7 @@
  
    toggleJson(path, cx) {
      if (this.expanded.has(path)) this.expanded.delete(path); else this.expanded.add(path);
@@ -162,7 +174,7 @@
      cx.notify();
    }
  
-@@ -348,7 +379,7 @@
+@@ -348,7 +382,7 @@
      this.markdownBlocks = staged.blocks; this.headings = staged.headings; this.imageWarning = staged.unavailable;
      this.markdownLook = JSON.stringify(look);
      if (this.anchor && !this.headings.some(h => h.slug === this.anchor)) {
@@ -171,16 +183,16 @@
      }
      this.watchTargets(this.selected.on ? [] : [this.selected.file, ...staged.files], cx);
    }
-@@ -360,7 +391,7 @@
+@@ -360,7 +394,7 @@
      this.markdownBusy = true;
      cx.spawn(async cx => {
        try {
 -        const staged = await stageMarkdown(text || "", selected, look);
-+        const staged = await stageMarkdown(text || "", selected, look, this.mediaCache);
++        const staged = await stageMarkdown(text || "", selected, look, this.mediaCache, this.markdownParsed);
          if (!this.current(request) || this.markdownRequest !== token || this.text !== text) return;
          if (JSON.stringify(appearance()) !== JSON.stringify(look)) { this.refreshMarkdown(cx); return; }
          this.acceptMarkdown(staged, look, cx);
-@@ -384,9 +415,12 @@
+@@ -384,9 +418,12 @@
      doc.saving = true; doc.saveError = null; this.confirmDiscard = false; this.persistDrafts(); cx.notify();
      cx.spawn(async cx => {
        try {
@@ -195,7 +207,7 @@
        finally {
          doc.saving = false; this.persistDrafts();
          if (!this.closed) cx.notify();
-@@ -421,9 +455,9 @@
+@@ -421,9 +458,9 @@
      if (!next) return;
      this.tree?.close();
      if (remember && this.selected) this.remember();
@@ -207,7 +219,7 @@
      this.load(cx, notify);
    }
  
-@@ -450,8 +484,11 @@
+@@ -450,8 +487,11 @@
            if (localCopy) this.watchTargets([localCopy], cx);
          } else {
            const draft = !selected.on && this.documents.get(selected.file);
@@ -221,7 +233,7 @@
            catch (error) { if (!draft || !this.dirty(draft)) throw error; value = null; }
            if (!active()) return;
            if (draft && (this.dirty(draft) || draft.saving)) {
-@@ -459,24 +496,26 @@
+@@ -459,24 +499,26 @@
              this.text = draft.text; this.truncated = false;
              this.pin();
            } else {
@@ -246,7 +258,7 @@
 +          if (type === "markdown" && !this.source) {
              const text = this.text, look = appearance();
 -            const staged = await stageMarkdown(text, selected, look);
-+            const staged = await stageMarkdown(text, selected, look, this.mediaCache);
++            const staged = await stageMarkdown(text, selected, look, this.mediaCache, this.markdownParsed);
              if (!active()) return;
              if (text === this.text) this.acceptMarkdown(staged, look, cx);
 -          } else if (richText(type)) this.refreshData();
@@ -254,7 +266,7 @@
            if (!active()) return;
            this.updateEditor();
          }
-@@ -521,7 +560,7 @@
+@@ -521,7 +563,7 @@
          const doc = this.document, request = this.request;
          cx.spawn(async cx => {
            try {
@@ -263,7 +275,7 @@
              if (!this.current(request) || this.document !== doc) return;
              if (!this.dirty(doc) && !doc.saving && disk !== doc.base) { this.load(cx); return; }
              doc.external = disk !== doc.base;
-@@ -540,6 +579,18 @@
+@@ -540,6 +582,18 @@
        }
        if (this.loading) this.reloadPending = true; else this.load(cx);
      } else this.tree?.refresh(cx);
@@ -282,7 +294,7 @@
    }
  
    watchTargets(files, cx) {
-@@ -562,13 +613,20 @@
+@@ -562,13 +616,20 @@
              if (this.closed || this.watchers.get(dir) !== token || !changed.length) return;
              if (this.watchErrors.delete(dir)) cx.notify();
              // A directory event can represent an atomic save or a folder rename.
@@ -308,7 +320,7 @@
              token.pending = watchFolder(dir);
            }
          } catch (error) {
-@@ -589,11 +647,11 @@
+@@ -589,11 +650,11 @@
        const link = resolveLink(this.selected.file, href);
        if (link.url) cx.open_url(link.url);
        else if (link.file && link.file !== this.selected.file) {
@@ -322,7 +334,7 @@
          if (this.anchor === link.anchor && !this.source) return;
          this.remember(); this.anchor = link.anchor; this.source = false; this.actionError = null; cx.notify();
        }
-@@ -611,7 +669,7 @@
+@@ -611,7 +672,7 @@
        const previous = this.history.pop();
        const same = this.selected?.file === previous.target.file && this.selected?.on === previous.target.on;
        this.selected = previous.target; this.source = previous.source; this.zoom = previous.zoom; this.page = previous.page; this.total = 0;
@@ -331,7 +343,7 @@
        if (same && this.code) { this.actionError = null; this.setSource(this.source, cx); } else this.load(cx);
      } else if (this.owner.mode === "paired") {
        run("layout.select", { stack: this.owner.stack, child: "files-plus-tree" });
-@@ -731,78 +789,78 @@
+@@ -731,78 +792,78 @@
        .on_key_down((event, cx) => this.keyDown(event, cx))
        .child(h_flex().id("preview-toolbar").h(42).flex_none().px(8).gap(2).items_center().border_b(0.5).border_color(colors.border)
          .when(Boolean(file) && panelFrame, el => el.child(button("preview-back", "←", colors, cx => this.back(cx))))
@@ -439,7 +451,7 @@
      if (this.media) {
        const size = this.mediaSize();
        const x = (this.viewport.width - size.width) / 2 + this.pan.x;
-@@ -830,7 +888,7 @@
+@@ -830,7 +891,7 @@
    }
  
    async close() {
@@ -481,7 +493,7 @@
          return div().id(`preview-diagram-${index}`).w_full().h(block.media.height).flex_none().overflow_x_scrollbar()
 --- a/markdown.js
 +++ b/markdown.js
-@@ -58,13 +58,32 @@
+@@ -58,13 +58,39 @@
    });
  }
  
@@ -503,11 +515,19 @@
 +const imageLimiter = limiter(4);
 +
 +// `cache` maps `${on}\0${file}` to a pending or resolved loadMedia(), so a
-+// theme change reuses images already read in this session.
-+export async function stageMarkdown(text, target, look, cache = null) {
++// theme change reuses images already read in this session. `parsed` caches the
++// structure and image references for `text`: a theme change only re-renders
++// diagrams, it does not walk the document again.
++export async function stageMarkdown(text, target, look, cache = null, parsed = null) {
    const blocks = [], files = new Set(), staged = new Map();
-   const { headings, diagrams } = markdownStructure(text);
-+  const images = imageReferences(text);
+-  const { headings, diagrams } = markdownStructure(text);
++  let headings, diagrams, images;
++  if (parsed?.text === text) ({ headings, diagrams, images } = parsed);
++  else {
++    ({ headings, diagrams } = markdownStructure(text));
++    images = imageReferences(text);
++    if (parsed) { parsed.text = text; parsed.headings = headings; parsed.diagrams = diagrams; parsed.images = images; }
++  }
    const events = [
      ...headings.map(heading => ({ start: heading.start, end: heading.start, heading })),
      ...diagrams.map(value => ({ ...value, diagram: true })),
@@ -516,7 +536,7 @@
    ].sort((a, b) => a.start - b.start || (a.heading ? -1 : 1));
    let unavailable = false, cursor = 0;
    let pendingHeading = null;
-@@ -72,6 +91,34 @@
+@@ -72,6 +98,34 @@
      if (end > cursor) { blocks.push({ text: text.slice(cursor, end), ...(pendingHeading ? { heading: pendingHeading } : {}) }); pendingHeading = null; }
      cursor = end;
    };
@@ -551,7 +571,7 @@
    let diagramCount = 0;
    for (const ref of events) {
      if (ref.start < cursor) continue;
-@@ -91,11 +138,16 @@
+@@ -91,11 +145,16 @@
        if (!link.file || kind(link.file) !== "image") continue;
        files.add(link.file);
        if (target.on) { unavailable = true; continue; }

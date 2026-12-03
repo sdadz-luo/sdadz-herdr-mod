@@ -12,7 +12,7 @@
  }
  
 -export const CLIPBOARD = "files-plus.clipboard", REVISION = "files-plus.revision";
-+export const CLIPBOARD = "files-plus.clipboard", REVISION = "files-plus.revision", CHANGES = "files-plus.changes";
++export const CLIPBOARD = "files-plus.clipboard", CHANGED = "files-plus.changed";
  const windows = on => !on && window().platform === "windows";
  const destination = target => target.kind === "file" ? dirname(target.path) : target.path;
 -async function checked(command, args, on) {
@@ -74,7 +74,7 @@
      validate?.();
    };
    validateDestination();
-@@ -116,17 +127,17 @@
+@@ -116,29 +127,60 @@
    try {
      validateDestination();
      const destination = focused();
@@ -94,8 +94,36 @@
 +  if (!name.trim() || name === "." || name === ".." || /[/\\\x00-\x1f\x7f]/.test(name)) throw new Error("名称不能包含路径分隔符或控制字符");
    return name;
  }
++// Windows 本地优先走 node：一次进程约 70ms，PowerShell 约 350ms。退出码 3
++// 表示目标已存在，其余失败回退 PowerShell（权限、占用等交给它报错或重试）。
++const EXISTS_SCRIPT = "const fs=require('fs');try{fs.lstatSync(process.argv[1]);process.exit(0)}catch(e){process.exit(e.code==='ENOENT'||e.code==='ENOTDIR'?1:2)}";
++const AVAILABLE_SCRIPT = [
++  "const fs=require('fs'),path=require('path');",
++  "const dir=process.argv[1],name=process.argv[2],isDir=process.argv[3]==='dir';",
++  "const taken=p=>{try{fs.lstatSync(p);return true}catch(e){return !(e.code==='ENOENT'||e.code==='ENOTDIR')}};",
++  "const dot=isDir?-1:name.lastIndexOf('.'),stem=dot>0?name.slice(0,dot):name,ext=dot>0?name.slice(dot):'';",
++  "let target=path.join(dir,name);",
++  "for(let n=1;taken(target);n++)target=path.join(dir,stem+(n===1?' copy':' copy '+n)+ext);",
++  "process.stdout.write(target);",
++].join("");
++const CREATE_SCRIPT = [
++  "const fs=require('fs');",
++  "const p=process.argv[1],kind=process.argv[2];",
++  "try{fs.statSync(p);process.exit(3)}catch(e){if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')process.exit(2)}",
++  "try{if(kind==='dir')fs.mkdirSync(p);else fs.writeFileSync(p,'',{flag:'wx'})}catch(e){if(e.code==='EEXIST')process.exit(3);throw e}",
++].join("");
++const RENAME_SCRIPT = [
++  "const fs=require('fs');",
++  "const src=process.argv[1],dst=process.argv[2];",
++  "try{fs.statSync(dst);process.exit(3)}catch(e){if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')process.exit(2)}",
++  "fs.renameSync(src,dst);",
++].join("");
  export async function exists(path, on) {
-@@ -135,7 +146,7 @@
+   if (windows(on)) {
++    const node = await exec("node", ["-e", EXISTS_SCRIPT, path]).catch(() => null);
++    if (node?.code === 0) return true;
++    if (node?.code === 1) return false;
+     const result = await powershell('param($p) if (Test-Path -LiteralPath $p) { "yes" }', [path]);
      return result.stdout.trim() === "yes";
    }
    const result = await exec("sh", ["-c", '[ -e "$1" ] || [ -L "$1" ]', "files-plus", path], { on });
@@ -104,7 +132,14 @@
    return result.code === 0;
  }
  export async function availablePath(dir, name, kind, on) {
-@@ -146,94 +157,209 @@
++  if (windows(on)) {
++    const node = await exec("node", ["-e", AVAILABLE_SCRIPT, dir, name, kind]).catch(() => null);
++    if (node?.code === 0 && node.stdout.trim()) return node.stdout.trim();
++  }
+   const dot = kind === "file" ? name.lastIndexOf(".") : -1;
+   const stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : "";
+   for (let n = 0; n < 10000; n++) {
+@@ -146,94 +188,222 @@
      const path = joinPath(dir, candidate);
      if (!await exists(path, on)) return path;
    }
@@ -114,10 +149,14 @@
 +  throw new Error("此文件夹中没有可用的副本名称");
 +}
 +// 受影响目录随 revision 一起交给面板，让它只重读这些目录而不是整棵树；
-+// 空列表退回全量刷新（工作区根变化等）。
++// 空列表退回全量刷新（工作区根变化等）。一次 setShared 只触发一轮重渲染。
 +export function changed(paths = []) {
-+  setShared(REVISION, (Number(shared(REVISION)) || 0) + 1);
-+  setShared(CHANGES, { at: Date.now(), paths: paths.filter(path => typeof path === "string" && path) });
++  const previous = shared(CHANGED);
++  setShared(CHANGED, {
++    rev: (Number(previous?.rev) || 0) + 1,
++    at: Date.now(),
++    paths: paths.filter(path => typeof path === "string" && path),
++  });
 +}
  
  export async function paste(target) {
@@ -212,16 +251,23 @@
  
  export async function createEntry(target, kind, name) {
    ensureTarget(target); validateName(name);
-   const path = joinPath(destination(target), name);
+-  const path = joinPath(destination(target), name);
 -  if (await exists(path, target.on)) throw new Error("An entry with this name already exists");
-+  if (await exists(path, target.on)) throw new Error("已存在同名条目");
++  const dir = destination(target), path = joinPath(dir, name);
    if (windows(target.on)) {
 -    await powershell('param($p,$kind) if (Test-Path -LiteralPath $p) { throw "An entry with this name already exists" }; New-Item -Path $p -ItemType $kind -ErrorAction Stop | Out-Null', [path, kind === "file" ? "File" : "Directory"]);
-+    await powershell('param($p,$kind) if (Test-Path -LiteralPath $p) { throw "已存在同名条目" }; New-Item -Path $p -ItemType $kind -ErrorAction Stop | Out-Null', [path, kind === "file" ? "File" : "Directory"]);
-   } else if (kind === "file") await shell('set -C; : > "$1"', [path], target.on);
-   else await checked("mkdir", [path], target.on);
+-  } else if (kind === "file") await shell('set -C; : > "$1"', [path], target.on);
+-  else await checked("mkdir", [path], target.on);
 -  changed();
-+  changed([destination(target)]);
++    const node = await exec("node", ["-e", CREATE_SCRIPT, path, kind]).catch(() => null);
++    if (node?.code === 3) throw new Error("已存在同名条目");
++    if (node?.code !== 0) await powershell('param($p,$kind) if (Test-Path -LiteralPath $p) { throw "已存在同名条目" }; New-Item -Path $p -ItemType $kind -ErrorAction Stop | Out-Null', [path, kind === "file" ? "File" : "Directory"]);
++  } else {
++    if (await exists(path, target.on)) throw new Error("已存在同名条目");
++    if (kind === "file") await shell('set -C; : > "$1"', [path], target.on);
++    else await checked("mkdir", [path], target.on);
++  }
++  changed([dir]);
    return path;
  }
  
@@ -230,13 +276,21 @@
 -  if (target.kind === "root") throw new Error("Workspace roots cannot be renamed here");
 +  if (target.kind === "root") throw new Error("工作区根目录不能在此重命名");
    if (name === basename(target.path)) return target.path;
-   const path = joinPath(dirname(target.path), name);
+-  const path = joinPath(dirname(target.path), name);
 -  if (await exists(path, target.on)) throw new Error("An entry with this name already exists");
-+  if (await exists(path, target.on)) throw new Error("已存在同名条目");
-   if (windows(target.on)) await powershell('param($p,$name) Rename-Item -LiteralPath $p -NewName $name -ErrorAction Stop', [target.path, name]);
-   else await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
+-  if (windows(target.on)) await powershell('param($p,$name) Rename-Item -LiteralPath $p -NewName $name -ErrorAction Stop', [target.path, name]);
+-  else await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
 -  changed();
-+  changed([dirname(target.path), target.path]);
++  const dir = dirname(target.path), path = joinPath(dir, name);
++  if (windows(target.on)) {
++    const node = await exec("node", ["-e", RENAME_SCRIPT, target.path, path]).catch(() => null);
++    if (node?.code === 3) throw new Error("已存在同名条目");
++    if (node?.code !== 0) await powershell('param($p,$name) Rename-Item -LiteralPath $p -NewName $name -ErrorAction Stop', [target.path, name]);
++  } else {
++    if (await exists(path, target.on)) throw new Error("已存在同名条目");
++    await shell('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; }', [target.path, path], target.on);
++  }
++  changed([dir, target.path]);
    return path;
  }
  
@@ -970,7 +1024,7 @@
 -import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, READ } from "./roots.js";
 -import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, menuLayout, menuItems } from "./actions.js";
 +import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, pathKey, prune, READ } from "./roots.js";
-+import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, CHANGES, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
++import { captureTarget, captureWorkspaceContext, insertReference, installed, CHANGED, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
  import { appearance, sourceStyle } from "./appearance.js";
  import { visibleRows, retainClosingRows, TreeView, RowChunk, CHUNK_SIZE, FOLDER_MOTION } from "./tree.js";
  import { metrics, calibrationProbe, viewport, zoom, dialogLayout } from "./metrics.js";
@@ -1110,7 +1164,7 @@
 +    this.async = cx;
      this.entries = new Map(); this.folders = new Set(); this.pending = new Map(); this.watches = new Map(); this.marks = {};
 -    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map();
-+    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.rowRev = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGES)?.at || 0;
++    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.rowRev = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGED)?.at || 0;
      this.look = appearance();
      this.lookKey = JSON.stringify(this.look);
      this.treeView = cx.new(TreeView, { chunks: [], panel: this, look: this.look });
@@ -1118,7 +1172,8 @@
 +    this.search = new FileSearch(this, directory, cx, directoryMany);
      this.handle = cx.focus_handle();
      this.commands(cx);
-     this.revision = shared(REVISION);
+-    this.revision = shared(REVISION);
++    this.revision = shared(CHANGED)?.rev || 0;
      if (checking()) return;
      this.refresh(cx);
 -    cx.timer.every(10000, cx => { if (this.on) this.refresh(cx); });
@@ -1251,7 +1306,7 @@
 -      this.pending = new Map(); this.marks = {}; this.rootInfo = null; this.stopWatches(); this.show(null); this.error = null; this.loading = null; this.watchError = null;
 +      this.pending = new Map(); this.marks = {}; this.rootInfo = null; this.stopWatches(); this.prefetched.clear(); this.show(null); this.error = null; this.loading = null; this.watchError = null;
        this.generation = {}; this.entryCount = 0; this.limits.clear(); this.gitCache.clear(); this.changedPaths = new Set(); this.changeTimer = false; this.gitTimer = null;
-+      this.lastChangeAt = shared(CHANGES)?.at || 0;
++      this.lastChangeAt = shared(CHANGED)?.at || 0;
        this.refreshAgain = null; this.treeVersion++; this.selectedFile = null; this.agentTarget = null;
        this.closingKeys = new Set(); this.exitTimer = null; this.fresh = new Set(); this.revealPath = null;
        this.manualWidthSpace = null; this.lastRequestedWidth = null; this.resizePending = null; this.fitSignature = null; this.fitCause = "user";
@@ -1623,17 +1678,19 @@
        if (!shouldFit(desired, this.panelSize.width / zoom(), token.cause)) return;
        this.lastRequestedWidth = desired; this.resizePending = token;
        run("layout.resize", { id: fit.node, px: desired });
-@@ -569,14 +840,21 @@
+@@ -568,18 +839,25 @@
+     this.syncPending = true;
      cx.timer.after(0, cx => {
        this.syncPending = false;
-       const loc = this.location(), revision = shared(REVISION);
+-      const loc = this.location(), revision = shared(REVISION);
 -      if (loc.key !== this.context || this.revision !== revision) { this.revision = revision; this.refresh(cx); }
 -      else this.syncTree(cx, loc);
++      const loc = this.location(), changes = shared(CHANGED), revision = changes?.rev || 0;
 +      if (loc.key !== this.context) { this.revision = revision; this.refresh(cx); }
 +      else if (this.revision !== revision) {
 +        this.revision = revision;
 +        // 变更方给出受影响目录时只重读这些目录；没有就退回全量。
-+        const changes = shared(CHANGES), fresh = (changes?.at || 0) > this.lastChangeAt;
++        const fresh = (changes?.at || 0) > this.lastChangeAt;
 +        if (fresh) this.lastChangeAt = changes.at;
 +        const paths = fresh && Array.isArray(changes.paths) && changes.paths.length ? new Set(changes.paths) : null;
 +        this.refresh(cx, paths ? { paths } : {});
@@ -1647,7 +1704,11 @@
 +    this.scheduleFit(cx, "background", loc);
      const activeRoot = rootOf(loc.cwd, this.rootInfo || this.workspace?.folders || [])?.path;
      const look = appearance(), { colors: t, font } = look;
-     if (loc.key !== this.context || this.revision !== shared(REVISION) || activeRoot !== this.activeRoot || this.treeSignature !== JSON.stringify([this.treeVersion, activeRoot, look]) || this.code && this.previewStyle !== JSON.stringify(sourceStyle())) this.scheduleSync(cx);
+-    if (loc.key !== this.context || this.revision !== shared(REVISION) || activeRoot !== this.activeRoot || this.treeSignature !== JSON.stringify([this.treeVersion, activeRoot, look]) || this.code && this.previewStyle !== JSON.stringify(sourceStyle())) this.scheduleSync(cx);
++    if (loc.key !== this.context || this.revision !== (shared(CHANGED)?.rev || 0) || activeRoot !== this.activeRoot || this.treeSignature !== JSON.stringify([this.treeVersion, activeRoot, look]) || this.code && this.previewStyle !== JSON.stringify(sourceStyle())) this.scheduleSync(cx);
+     const entry = workspaceOf(this.spaceId), roots = this.rootInfo || entry?.folders || [];
+     const fileRoot = this.file ? rootOf(this.file, roots) : null;
+     const add = Boolean(this.root || entry?.folders.length) && this.on === null && appWindow().platform !== "windows";
 @@ -596,22 +874,22 @@
        .on_mouse_move((event, cx) => dragMove(this, event, cx))
        .child(calibrationProbe(cx => { this.scheduleFit(cx); cx.notify(); }))

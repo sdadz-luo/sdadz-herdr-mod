@@ -75,6 +75,7 @@ export default class PreviewPlus extends View {
   init(_props, cx) {
     this.documents = new Map();
     this.mediaCache = new Map();
+    this.markdownParsed = { text: null };
     this.wrap = localStorage.getItem("preview-plus.wrap") === "true";
     try {
       for (const draft of JSON.parse(localStorage.getItem("preview-plus.drafts") || "[]")) {
@@ -122,7 +123,9 @@ export default class PreviewPlus extends View {
     });
     // Only remote directory listings need a bounded refresh timer; live app data does not.
     cx.timer.every(10000, cx => { if (this.selected?.on) this.poll(cx); else if (this.tree?.location.on && !this.selected) this.tree.refresh(cx); });
-    cx.timer.every(60000, cx => { if (this.selected && !this.selected.on) this.poll(cx); else this.tree?.refresh(cx); });
+    cx.timer.every(60000, cx => { if (!this.selected) this.tree?.refresh(cx); });
+    // 本地媒体由 watch 驱动；5 分钟只作 watch 失效后的兜底，避免每分钟起 Python。
+    cx.timer.every(300000, cx => { if (this.selected && !this.selected.on) this.poll(cx); });
   }
 
   sync(cx) {
@@ -391,7 +394,7 @@ export default class PreviewPlus extends View {
     this.markdownBusy = true;
     cx.spawn(async cx => {
       try {
-        const staged = await stageMarkdown(text || "", selected, look, this.mediaCache);
+        const staged = await stageMarkdown(text || "", selected, look, this.mediaCache, this.markdownParsed);
         if (!this.current(request) || this.markdownRequest !== token || this.text !== text) return;
         if (JSON.stringify(appearance()) !== JSON.stringify(look)) { this.refreshMarkdown(cx); return; }
         this.acceptMarkdown(staged, look, cx);
@@ -512,7 +515,7 @@ export default class PreviewPlus extends View {
           // stage，打开 .md 不再先跑一遍全部图表/图片。
           if (type === "markdown" && !this.source) {
             const text = this.text, look = appearance();
-            const staged = await stageMarkdown(text, selected, look, this.mediaCache);
+            const staged = await stageMarkdown(text, selected, look, this.mediaCache, this.markdownParsed);
             if (!active()) return;
             if (text === this.text) this.acceptMarkdown(staged, look, cx);
           } else if (richText(type) && !this.source) this.refreshData();

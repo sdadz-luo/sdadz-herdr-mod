@@ -87,7 +87,7 @@ export class DiffView {
   init(cx) {
     this.space = props().space;
     this.listId = `gc-diff-${Math.random().toString(36).slice(2)}`;
-    this.rows = []; this.pairs = null; this.width = 300; this.offset = 0;
+    this.rows = []; this.pairs = null; this.width = 300; this.offset = 0; this.add = 0; this.del = 0;
     this.sync(cx);
     // Picks arrive through shared state, which re-renders this copy; files change under it.
     // A commit's diff never changes, so only working-tree views poll: the
@@ -116,10 +116,10 @@ export class DiffView {
     const id = e ? `${e.at}` : null;
     if (id === this.seen) return;
     this.seen = id;
-    if (!e) { this.item = null; this.rows = []; this.pairs = null; return; }
+    if (!e) { this.item = null; this.rows = []; this.pairs = null; this.add = 0; this.del = 0; return; }
     if (!e.tab) cx.spawn(async () => this.claim());
     this.item = e.item; this.root = e.source.root; this.on = e.source.on ?? null;
-    this.rows = []; this.pairs = null; this.offset = 0; this.error = null; this.watchTimer = null;
+    this.rows = []; this.pairs = null; this.offset = 0; this.error = null; this.watchTimer = null; this.add = 0; this.del = 0;
     if (this.root !== this.watched && !this.on) this.watch(this.root, cx);
     this.reload(cx);
   }
@@ -162,6 +162,8 @@ export class DiffView {
         const lines = await loadDiff(item, { root, on, hasHead: head.code === 0, untracked });
         if (seen !== this.seen) return;
         this.rows = G.diffRows(lines, { headers: item.area !== "file" }); this.pairs = null;
+        this.add = this.rows.reduce((n, r) => n + (r.kind === "+" ? 1 : 0), 0);
+        this.del = this.rows.reduce((n, r) => n + (r.kind === "-" ? 1 : 0), 0);
         this.width = Math.max(300, ...this.rows.map((r) => r.text.length * 7 + 20)); this.error = null;
       } catch (e) { if (seen === this.seen) this.error = String(e?.message ?? e); }
       // A pick that came in meanwhile asked for another load (`again`), or changed `seen`: load it now.
@@ -182,7 +184,7 @@ export class DiffView {
   }
 
   header(t, layout) {
-    const add = this.rows.filter((r) => r.kind === "+").length, del = this.rows.filter((r) => r.kind === "-").length;
+    const add = this.add, del = this.del;
     const what = this.item.area === "commit" ? `提交 ${this.item.short} · ${this.item.author} · ${this.item.when}`
       : this.item.area === "stash" ? `贮藏 ${this.item.ref}` : "工作区与索引对比 HEAD";
     return v_flex().flex_none().border_b(1).border_color(t.border)
