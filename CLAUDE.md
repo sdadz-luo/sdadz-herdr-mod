@@ -159,6 +159,30 @@ git 自身的原始输出、分支名、路径、哈希保持原样。汉化后�
   `mods/<name>/...`；要改名用 `herdr-app do mod.clone`。
 - 依赖外部命令时写清回退路径（node → PowerShell；Python 不可用时降级到什么）。
 
+### 性能约定
+
+- 目录读取批量走 `node`：files-plus 的搜索（`directoryMany`，每批 8 个）
+  和兜底刷新（每批 64 个）一次进程读多个目录；PowerShell 只作回退。
+  不要在循环里逐目录 `exec`。
+- 文件树分块按首行 key 粘滞（`syncTree`）：展开/收起只重建受影响的块，
+  下方 chunk 复用同一实体和内容。不要改回按固定行号切片。
+- 展开命中预取时在 `toggle` 里同步 `applyListing`，展开只画一次；
+  不要先渲染「正在加载…」占位行再替换。
+- `rowRev` 必须单调递增，切换上下文时不要归零，否则粘滞分块的 key
+  会和旧块碰撞。
+- Herdr 的 `v_virtual_list` / `uniform_list` 渲染器里调用事件处理器会
+  抛错，`on_item_click` 只给 key 不给位置。带逐行复选框或悬停按钮的
+  列表（git-changes 更改列表、文件树）不要直接换成虚拟列表。
+- Git 面板的 watch 事件必须去抖（300ms，面板与主区域 diff 都适用）；
+  工作区文件事件不重读 `git log`，History 的未提交计数用
+  `updateChanges` 原地更新。
+- preview-plus 的 Markdown 在源码模式不 stage；内嵌图片走会话缓存，
+  watch 命中时按后缀失效；`imageLimiter` 是模块级的，不要按文档新建。
+- 草稿写入必须去抖（400ms），关闭时同步落盘。
+- 定时器只作 `watchFolder` 失效的兜底（files-plus 10 秒、
+  git-changes 60 秒）；不要删除，也不要在每帧 render 里做清理或
+  宿主查询。
+
 ### 公开仓库注意
 
 - 文档、代码和提交里不写个人绝对路径、用户名、令牌；命令用 `~`、
