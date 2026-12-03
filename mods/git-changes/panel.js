@@ -50,7 +50,7 @@ export class Panel {
     this.tab = props()?.tab ?? localStorage.getItem("tab") ?? "changes";
     this.collapsed = JSON.parse(localStorage.getItem("collapsed") ?? "{}");
     this.signoff = localStorage.getItem("signoff") === "1";
-    this.message = ""; this.menuActions = {}; this.menuSerial = 0;
+    this.message = ""; this.menuActions = {}; this.menuSerial = 0; this.hoverPending = false;
     this.pickSeen = shared("git-changes.pick")?.at; this.seenChange = shared("git-graph.changed");
     this.handle = cx.focus_handle();
     this.editor = TextareaState.new({ placeholder: "" });
@@ -78,25 +78,42 @@ export class Panel {
     cx.spawn(async (cx) => {
       try {
         while (this.watched === root) {
-          await watchFolder(root);
-          if (this.watched === root) this.refresh(cx);
+          const paths = await watchFolder(root);
+          if (this.watched !== root) return;
+          if (!paths.length) continue;
+          // 一次保存会连报几个事件；合并成一次 refresh，避免每个事件都跑一遍
+          // status、numstat 和 log。
+          this.pendingPaths = [...(this.pendingPaths || []), ...paths];
+          if (this.watchTimer) continue;
+          const token = this.watchTimer = {};
+          cx.timer.after(300, (cx) => {
+            if (this.watchTimer !== token) return;
+            this.watchTimer = null;
+            const pending = this.pendingPaths || [];
+            this.pendingPaths = null;
+            if (this.watched === root) this.refresh(cx, { paths: pending });
+          });
         }
-      } catch { this.watched = null; }
+      } catch { this.watched = null; this.watchTimer = null; this.pendingPaths = null; }
     });
   }
 
   reset() {
-    this.menuActions = {}; this.armed = null;
+    this.menuActions = {}; this.armed = null; this.watchTimer = null; this.pendingPaths = null;
+    this.hovered = null; this.hoverPending = false;
     this.root = null; this.branch = null; this.entries = []; this.stashes = []; this.last = null; this.history.clear();
     this.limited = false;
   }
 
-  refresh(cx) {
+  refresh(cx, options = {}) {
     const { cwd, on } = location(), context = key();
+    // 工作区文件事件不会改变提交图；只有 .git 下的变动、面板动作和定时轮询
+    // 才重读 log。read() 里的签名仍会二次比对。
+    const refsChanged = !options.paths || options.paths.some(path => /(^|[\\/])\.git([\\/]|$)/.test(path));
     if (context !== this.context) {
       this.context = context; this.contextVersion = (this.contextVersion ?? 0) + 1; this.reset();
       this.message = ""; this.editor.set_value(""); this.amend = false;
-      this.error = null; this.note = null; this.watched = null;
+      this.error = null; this.note = null; this.watched = null; this.watchTimer = null; this.pendingPaths = null;
     }
     if (this.loading || this.busy) { this.again = true; return; }
     if (!cwd) return;
@@ -116,7 +133,13 @@ export class Panel {
           hasHead ? git(G.historyArgs({ all: false, limit: 1 })) : null]);
         if (key() !== context) return;
         // The graph is read only while it shows; switching to it reads it.
-        if (this.tab === "history") await this.history.read(git, { changes: s.entries.length, head: s.branch.oid, upstream: s.branch.upstream });
+        // Working-tree events only change the uncommitted row, which is
+        // recomputed from the commits already held.
+        if (this.tab === "history") {
+          if (refsChanged || !this.history.signature || this.history.head !== s.branch.oid)
+            await this.history.read(git, { changes: s.entries.length, head: s.branch.oid, upstream: s.branch.upstream });
+          else this.history.updateChanges(s.entries.length, s.branch.oid);
+        }
         if (key() !== context) return;
         const numstat = G.parseNumstat(...stats.filter((r) => r.code === 0).map((r) => r.stdout));
         this.entries = s.entries.slice(0, G.LIMIT).map((e) => ({ ...e, area: "file", add: 0, del: 0, ...(numstat[e.path] ?? {}) }));
@@ -454,15 +477,15 @@ export class Panel {
       .child(div().min_w(18).px(4).rounded(4).bg(t.raised).text_size(10.5).text_color(t.muted).text_center().child(String(list.length)));
   }
 
-  fileRow(e, t, depth = 0) {
+  fileRow(e, t, depth = 0, shownKey = itemKey(this.shown())) {
     const parts = e.path.split("/"), name = parts.pop(), id = e.path, tree = this.listMode === "tree";
     const hovered = this.hovered === id || this.armed === `discard-${id}`;
     const color = e.conflict || e.status === "D" ? t.ansi1 : e.untracked || e.status === "A" ? t.ansi2 : t.blocked;
-    const selected = this.isShown(e);
+    const selected = itemKey(e) === shownKey;
     return h_flex().id(`row-${id}`).h(ROW).flex_none().pl(8 + depth * 14).pr(6).gap(8).items_center().rounded(6).cursor_pointer()
       .border_1().border_color(selected ? t.accent : t.background + "00").when(selected, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
       .tooltip(e.path)
-      .on_hover((h, cx) => { if (h) this.hovered = id; else if (this.hovered === id) this.hovered = null; cx.notify(); })
+      .on_hover((h, cx) => this.setHover(h ? id : this.hovered === id ? null : this.hovered, cx))
       .on_click((_ev, cx) => this.pick(e, cx))
       .on_mouse_down("right", (_ev, cx) => { cx.stop_propagation(); this.fileMenu(e, cx); })
       .child(this.checkbox(`stage-${id}`, e.staged, t, (cx) => this.act(cx, e.staged === "all" ? "取消暂存" : "暂存", G.toggleArgs(e, this.hasHead))))
@@ -478,10 +501,8 @@ export class Panel {
         .child(div().text_size(11).text_color(t.ansi1).child(`−${e.del}`)));
   }
 
-  folderRow(row, area, list, t) {
+  folderRow(row, area, inside, state, t) {
     const key = `${area}:${row.path}`, open = !this.folded.has(key);
-    const inside = list.filter((e) => e.path.startsWith(`${row.path}/`));
-    const state = inside.every((e) => e.staged === "all") ? "all" : inside.some((e) => e.staged !== "none") ? "some" : "none";
     return h_flex().id(`folder-${key}`).h(ROW).flex_none().pl(8 + row.depth * 14).pr(6).gap(6).items_center().rounded(6).cursor_pointer()
       .hover((s) => s.bg(t.hover)).tooltip(row.path)
       .on_click((_e, cx) => this.fold(key, cx))
@@ -492,18 +513,20 @@ export class Panel {
       .when(!open, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(String(row.files))));
   }
 
-  // A group's files, as a folder tree or a flat list.
-  groupRows(area, list, t) {
-    if (this.listMode === "flat") return list.map((e) => this.fileRow(e, t));
-    const closed = new Set([...this.folded].filter((k) => k.startsWith(`${area}:`)).map((k) => k.slice(area.length + 1)));
-    return G.fileTree(list, closed).map((r) => (r.kind === "folder" ? this.folderRow(r, area, list, t) : this.fileRow(r.entry, t, r.depth)));
+  // 悬停只改这一处状态；同一帧里进出多行时合并成一次重绘。
+  setHover(id, cx) {
+    if (this.hovered === id) return;
+    this.hovered = id;
+    if (this.hoverPending) return;
+    this.hoverPending = true;
+    cx.timer.after(0, (cx) => { this.hoverPending = false; cx.notify(); });
   }
 
-  stashRow(s, t) {
-    const id = `stash-${s.ref}`, hovered = this.hovered === id || this.armed === `drop-${s.ref}`, selected = this.isShown(s);
+  stashRow(s, t, shownKey = itemKey(this.shown())) {
+    const id = `stash-${s.ref}`, hovered = this.hovered === id || this.armed === `drop-${s.ref}`, selected = itemKey(s) === shownKey;
     return h_flex().id(`row-${id}`).h(ROW).flex_none().pl(8).pr(6).gap(8).items_center().rounded(6).cursor_pointer()
       .border_1().border_color(selected ? t.accent : t.background + "00").when(selected, (el) => el.bg(t.selected)).hover((st) => st.bg(t.hover))
-      .on_hover((h, cx) => { if (h) this.hovered = id; else if (this.hovered === id) this.hovered = null; cx.notify(); })
+      .on_hover((h, cx) => this.setHover(h ? id : this.hovered === id ? null : this.hovered, cx))
       .on_click((_ev, cx) => this.pick(s, cx))
       .on_mouse_down("right", (_ev, cx) => { cx.stop_propagation(); this.stashMenu(s, cx); })
       .child(svg(icon("stash")).size(13).flex_none().text_color(t.dim))
@@ -530,13 +553,34 @@ export class Panel {
 
   changesList(t) {
     const out = [], conflicts = [], tracked = [], untracked = [];
+    // 每行都调一次 shared() 会把 1000 行的面板变成 1000 次宿主调用；每帧算一次。
+    const shownKey = itemKey(this.shown());
     for (const e of this.entries) (e.conflict ? conflicts : e.untracked ? untracked : tracked).push(e);
     for (const [area, title, list] of [["conflict", "冲突", conflicts], ["tracked", "已跟踪", tracked], ["untracked", "未跟踪", untracked], ["stash", "贮藏", this.stashes]]) {
       if (!list.length) continue;
       out.push(this.sectionHeader(area, title, list, t));
       if (this.collapsed[area]) continue;
-      const items = area === "stash" ? list.map((it) => this.stashRow(it, t)) : this.groupRows(area, list, t);
-      out.push(...items);
+      if (area === "stash") { out.push(...list.map((it) => this.stashRow(it, t, shownKey))); continue; }
+      if (this.listMode === "flat") { out.push(...list.map((e) => this.fileRow(e, t, 0, shownKey))); continue; }
+      // 每个文件夹的“内部条目”一次算好（按路径前缀分桶），避免每个文件夹行
+      // 再扫一遍整张列表。
+      const inside = new Map();
+      for (const e of list) {
+        const parts = e.path.split("/"); parts.pop();
+        let path = "";
+        for (const part of parts) {
+          path = path ? `${path}/${part}` : part;
+          const bucket = inside.get(path);
+          if (bucket) bucket.push(e); else inside.set(path, [e]);
+        }
+      }
+      const closed = new Set([...this.folded].filter((k) => k.startsWith(`${area}:`)).map((k) => k.slice(area.length + 1)));
+      for (const r of G.fileTree(list, closed)) {
+        if (r.kind !== "folder") { out.push(this.fileRow(r.entry, t, r.depth, shownKey)); continue; }
+        const entries = inside.get(r.path) || [];
+        const state = entries.every((e) => e.staged === "all") ? "all" : entries.some((e) => e.staged !== "none") ? "some" : "none";
+        out.push(this.folderRow(r, area, entries, state, t));
+      }
     }
     if (!this.entries.length) {
       out.unshift(v_flex().py(18).gap(4).items_center().text_color(t.dim)

@@ -45,10 +45,23 @@ export class History {
     this.commits = G.withUncommitted(this.base, changes, head);
     const { rows, width } = layoutLanes(this.commits);
     this.rows = rows; this.lanes = width; this.signature = signature;
+    this.head = head; this.upstream = upstream;
     this.index = new Map(this.commits.map((c, i) => [c.hash, i]));
     const shown = (name) => this.remotes || name === upstream;
     this.labels = new Map(this.commits.map((c) => [c.hash, G.labelsOf(c, shown)]));
     return true;
+  }
+
+  // Working-tree edits change only the uncommitted row; refresh it from the
+  // commits already read instead of running git log again.
+  updateChanges(changes, head) {
+    if (!this.base.length) return;
+    this.commits = G.withUncommitted(this.base, changes, head);
+    const { rows, width } = layoutLanes(this.commits);
+    this.rows = rows; this.lanes = width;
+    this.index = new Map(this.commits.map((c, i) => [c.hash, i]));
+    const shown = (name) => this.remotes || name === this.upstream;
+    this.labels = new Map(this.commits.map((c) => [c.hash, G.labelsOf(c, shown)]));
   }
 
   setAll(all) { this.all = all; this.limit = PAGE; this.signature = null; localStorage.setItem("history-all", all ? "1" : "0"); }

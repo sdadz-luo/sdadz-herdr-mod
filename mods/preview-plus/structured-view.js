@@ -2,13 +2,23 @@ import { div, uniform_list } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { jsonRows, LIMITS } from "./structured.js";
 
+// 展开状态只在点击时变化；按 (解析结果, 展开版本) 缓存行表，滚动和悬停
+// 不再每帧重走最多 1 万个节点。
+function rowsFor(panel, value) {
+  const version = panel.expandedVersion || 0, cache = panel.jsonCache;
+  if (cache && cache.value === value && cache.version === version) return cache.rows;
+  const rows = jsonRows(value, panel.expanded);
+  panel.jsonCache = { value, version, rows };
+  return rows;
+}
+
 export function structuredView(panel, type, colors) {
   const data = panel.dataPreview;
   if (!data) return div().flex_1();
   if (data.error) return v_flex().flex_1().p(16).gap(8).text_size(12)
     .child(div().text_color(colors.ansi1).child(data.error))
     .child(div().text_color(colors.muted).child("打开源码以查看或编辑原文。"));
-  const json = type === "json", visible = json ? jsonRows(data.value, panel.expanded) : data;
+  const json = type === "json", visible = json ? rowsFor(panel, data.value) : data;
   const id = `preview-data-${panel.selected.file}-${type}`, rows = visible.rows;
   const column = v_flex().flex_1().min_h(0).min_w(0);
   if (visible.truncated) column.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child("已达预览上限。源码保留完整文本。"));

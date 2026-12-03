@@ -10,20 +10,31 @@ const bare = name => name.replace(/^__(.+)__$/, "$1").replace(/^[._-]/, "");
 const opened = id => id.endsWith("_light") ? `${id.slice(0, -6)}-open_light` : `${id}-open`;
 const lookup = (table, key, dark) => (dark ? undefined : ICONS.light[table][key]) ?? ICONS[table][key];
 
+// 每行每帧都要查图标；同一路径的匹配结果固定，缓存后大目录滚动不再重复
+// 做小写、分段和表查找。深色/展开状态各算一个键。
+const iconCache = new Map();
 function iconFile(path, dir, open, dark) {
+  const cacheKey = `${dark ? 1 : 0}${dir ? 1 : 0}${open ? 1 : 0}\0${path}`;
+  const hit = iconCache.get(cacheKey);
+  if (hit !== undefined) return hit;
   // 根目录与工作区路径来自不同来源，统一成 / 再分段，否则 Windows 下整条路径会被当成一个名字。
   const parts = path.toLowerCase().replace(/\\/g, "/").split("/"), name = parts[parts.length - 1];
   const table = dir ? "folderNames" : "fileNames";
   const find = key => lookup(table, key, dark) ?? (dir ? lookup(table, bare(key), dark) : undefined);
   let id;
   for (let i = 0; !id && i < parts.length - 1; i++) id = find(parts.slice(i).join("/"));
+  let result;
   if (dir) {
     id ??= find(name) ?? ICONS.folder;
-    return `mods/files-plus/icons/${open ? opened(id) : id}.svg`;
+    result = `mods/files-plus/icons/${open ? opened(id) : id}.svg`;
+  } else {
+    id ??= lookup(table, name, dark);
+    for (let dot = name.indexOf("."); !id && dot !== -1; dot = name.indexOf(".", dot + 1)) id = lookup("fileExtensions", name.slice(dot + 1), dark);
+    result = `mods/files-plus/icons/${id ?? ICONS.file}.svg`;
   }
-  id ??= lookup(table, name, dark);
-  for (let dot = name.indexOf("."); !id && dot !== -1; dot = name.indexOf(".", dot + 1)) id = lookup("fileExtensions", name.slice(dot + 1), dark);
-  return `mods/files-plus/icons/${id ?? ICONS.file}.svg`;
+  if (iconCache.size > 4000) iconCache.clear();
+  iconCache.set(cacheKey, result);
+  return result;
 }
 
 export const CHUNK_SIZE = 100;

@@ -74,6 +74,7 @@ function button(id, label, colors, action, enabled = true, selected = false, ico
 export default class PreviewPlus extends View {
   init(_props, cx) {
     this.documents = new Map();
+    this.mediaCache = new Map();
     this.wrap = localStorage.getItem("preview-plus.wrap") === "true";
     try {
       for (const draft of JSON.parse(localStorage.getItem("preview-plus.drafts") || "[]")) {
@@ -83,7 +84,7 @@ export default class PreviewPlus extends View {
     } catch { this.draftError = "无法读取已保存的草稿。"; }
     this.history = []; this.watchers = new Map(); this.watchErrors = new Map(); this.watchedFiles = new Set();
     this.handle = cx.focus_handle();
-    this.anchor = ""; this.contents = false; this.expanded = new Set([""]);
+    this.anchor = ""; this.contents = false; this.expanded = new Set([""]); this.expandedVersion = 0;
     this.viewport = { width: 400, height: 500 }; this.zoom = null; this.page = 1; this.total = 0;
     this.pan = { x: 0, y: 0 };
     this.zoomInput = InputState.new({ value: "" });
@@ -187,7 +188,18 @@ export default class PreviewPlus extends View {
     this.text = this.document.text = code.value(); this.confirmDiscard = false;
     if (this.navigation === "find") this.updateFind(false);
     if (this.dirty()) this.pin();
-    this.persistDrafts(); cx.notify();
+    this.scheduleDrafts(cx); cx.notify();
+  }
+
+  // 每次击键都序列化全部草稿，对大文件很贵；合并成一次写入，关闭时仍同步落盘。
+  scheduleDrafts(cx) {
+    if (this.draftTimer) return;
+    const token = this.draftTimer = {};
+    cx.timer.after(400, () => {
+      if (this.draftTimer !== token) return;
+      this.draftTimer = null;
+      if (!this.closed) this.persistDrafts();
+    });
   }
 
   dirty(doc = this.document) { return Boolean(doc && doc.text !== doc.base); }
@@ -227,6 +239,7 @@ export default class PreviewPlus extends View {
   }
 
   persistDrafts() {
+    this.draftTimer = null;
     try {
       const drafts = [...this.documents.values()].filter(doc => this.dirty(doc) || doc.saving)
         .map(doc => ({ file: doc.file, base: doc.base, text: doc.text, encoding: doc.encoding || UTF8 }));
@@ -358,6 +371,7 @@ export default class PreviewPlus extends View {
 
   toggleJson(path, cx) {
     if (this.expanded.has(path)) this.expanded.delete(path); else this.expanded.add(path);
+    this.expandedVersion++;
     cx.notify();
   }
 
@@ -377,7 +391,7 @@ export default class PreviewPlus extends View {
     this.markdownBusy = true;
     cx.spawn(async cx => {
       try {
-        const staged = await stageMarkdown(text || "", selected, look);
+        const staged = await stageMarkdown(text || "", selected, look, this.mediaCache);
         if (!this.current(request) || this.markdownRequest !== token || this.text !== text) return;
         if (JSON.stringify(appearance()) !== JSON.stringify(look)) { this.refreshMarkdown(cx); return; }
         this.acceptMarkdown(staged, look, cx);
@@ -443,7 +457,7 @@ export default class PreviewPlus extends View {
     if (remember && this.selected) this.remember();
     this.selected = next; this.source = kind(next.file) === "markdown"; this.zoom = null; this.page = 1; this.total = 0;
     this.navigation = null;
-    this.anchor = anchor; this.contents = false; this.expanded = new Set([""]);
+    this.anchor = anchor; this.contents = false; this.expanded = new Set([""]); this.expandedVersion++;
     this.load(cx, notify);
   }
 
@@ -494,12 +508,14 @@ export default class PreviewPlus extends View {
               this.documents.set(selected.file, this.document);
             }
           }
-          if (type === "markdown") {
+          // Markdown 默认进源码模式：渲染用的图片和图表等真正切到预览时再
+          // stage，打开 .md 不再先跑一遍全部图表/图片。
+          if (type === "markdown" && !this.source) {
             const text = this.text, look = appearance();
-            const staged = await stageMarkdown(text, selected, look);
+            const staged = await stageMarkdown(text, selected, look, this.mediaCache);
             if (!active()) return;
             if (text === this.text) this.acceptMarkdown(staged, look, cx);
-          } else if (richText(type)) this.refreshData();
+          } else if (richText(type) && !this.source) this.refreshData();
           if (!active()) return;
           this.updateEditor();
         }
@@ -597,13 +613,20 @@ export default class PreviewPlus extends View {
             if (this.closed || this.watchers.get(dir) !== token || !changed.length) return;
             if (this.watchErrors.delete(dir)) cx.notify();
             // A directory event can represent an atomic save or a folder rename.
-            if (changed.some(path => {
+            const touched = new Set();
+            for (const path of changed) {
               const value = pathKey(path);
-              return [...this.watchedFiles].some(file => {
+              for (const file of this.watchedFiles) {
                 const canonical = pathKey(dirname(file) === dir ? `${physical}/${basename(file)}` : file), original = pathKey(file);
-                return original === value || canonical === value || canonical.startsWith(value + "/");
-              });
-            })) this.queueReload(cx);
+                if (original === value || canonical === value || canonical.startsWith(value + "/")) touched.add(file);
+              }
+            }
+            if (touched.size) {
+              // 内嵌图片变了：丢掉会话缓存，下一次 stage 重新读取。
+              const suffixes = [...touched].map(file => `\0${file}`);
+              for (const key of [...this.mediaCache.keys()]) if (suffixes.some(suffix => key.endsWith(suffix))) this.mediaCache.delete(key);
+              this.queueReload(cx);
+            }
             token.pending = watchFolder(dir);
           }
         } catch (error) {
@@ -646,7 +669,7 @@ export default class PreviewPlus extends View {
       const previous = this.history.pop();
       const same = this.selected?.file === previous.target.file && this.selected?.on === previous.target.on;
       this.selected = previous.target; this.source = previous.source; this.zoom = previous.zoom; this.page = previous.page; this.total = 0;
-      this.anchor = previous.anchor || ""; this.contents = previous.contents || false; this.expanded = new Set(previous.expanded || [""]);
+      this.anchor = previous.anchor || ""; this.contents = previous.contents || false; this.expanded = new Set(previous.expanded || [""]); this.expandedVersion++;
       if (same && this.code) { this.actionError = null; this.setSource(this.source, cx); } else this.load(cx);
     } else if (this.owner.mode === "paired") {
       run("layout.select", { stack: this.owner.stack, child: "files-plus-tree" });
@@ -865,7 +888,7 @@ export default class PreviewPlus extends View {
   }
 
   async close() {
-    this.closed = true; this.request = null; this.watchTargets([], null); this.tree?.close(); this.reloadTimer = null; this.releaseEditor(); this.zoomInput.release();
+    this.closed = true; this.request = null; this.draftTimer = null; this.watchTargets([], null); this.tree?.close(); this.reloadTimer = null; this.releaseEditor(); this.zoomInput.release();
     this.goInput.release(); this.findInput.release();
     this.persistDrafts(); await localStorage.flush();
   }

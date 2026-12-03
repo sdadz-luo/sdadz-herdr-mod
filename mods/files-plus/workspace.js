@@ -2,7 +2,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { spaces, panes, terminals, focused, exec, readTextFile, watchFolder, checking, nextCommand, window as appWindow, props, shared, setShared, run, openOverlay, layout, notify, pickFolder } from "herdr";
-import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, pathKey, READ } from "./roots.js";
+import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, pathKey, prune, READ } from "./roots.js";
 import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, CHANGES, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
 import { appearance, sourceStyle } from "./appearance.js";
 import { visibleRows, retainClosingRows, TreeView, RowChunk, CHUNK_SIZE, FOLDER_MOTION } from "./tree.js";
@@ -31,9 +31,28 @@ const TREE_SCRIPT = [
   "function walk(dir,level,key){const rows=list(dir);out[key]=rows;if(!rows||level<=1)return;let n=0;for(const [name,isDir] of rows){if(!isDir)continue;if(n++>=spread)break;walk(path.join(dir,name),level-1,key?key+'/'+name:name)}}",
   "walk(root,depth,'');process.stdout.write(JSON.stringify(out));",
 ].join("");
+// 搜索最多扫 256 个目录；Windows 上每个目录起一次 PowerShell 要约 350ms，
+// 一批目录交给一次 node 调用，失败时调用方回退逐目录读取。
+const SEARCH_SCRIPT = [
+  "const fs=require('fs');",
+  "const job=JSON.parse(process.argv[1]),out={},links=job.links===true;",
+  "for(const dir of job.paths){",
+  "  let h;try{h=fs.opendirSync(dir)}catch(e){out[dir]={error:e.message};continue}",
+  "  const rows=[];",
+  "  try{for(;;){const e=h.readSync();if(!e)break;if(e.name==='.git')continue;if(job.limit&&rows.length>=job.limit)break;rows.push([e.name,links?e.isDirectory():e.isDirectory()&&!e.isSymbolicLink()])}}",
+  "  catch(e){out[dir]={error:e.message};continue}",
+  "  finally{try{h.closeSync()}catch{}}",
+  "  out[dir]={rows};",
+  "}",
+  "process.stdout.write(JSON.stringify(out));",
+].join("");
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html", md: "markdown" };
 const collator = globalThis.Intl?.Collator ? new globalThis.Intl.Collator() : { compare: (a, b) => a.localeCompare(b) };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// 行对象每次 syncTree 都重建；字段相同就沿用旧 revision，chunk 只比较
+// 短数字串，不再对整块行做 JSON.stringify。
+const ROW_FIELDS = ["id", "key", "kind", "name", "depth", "path", "root", "detail", "open", "selected", "mark", "missing", "fresh", "leaving", "error"];
+const sameRow = (a, b) => ROW_FIELDS.every(field => a[field] === b[field]);
 
 export function changedDirectories(paths, roots, expanded) {
   const directories = new Set(); let git = false, search = false;
@@ -102,6 +121,28 @@ export async function directory(path, on, limit = PER_FOLDER) {
   return out;
 }
 
+// Windows only: list several folders in one node call, as a Map of
+// path -> { entries } or { error }. `links` keeps a symlinked folder as a
+// folder (the tree's prefetch does); search excludes it, as the PowerShell
+// listing does. Returns null when node cannot run, so the caller keeps the
+// per-folder directory() fallback.
+export async function directoryMany(paths, on, limit = PER_FOLDER, links = false) {
+  if (on || appWindow().platform !== "windows" || !paths.length) return null;
+  const job = { paths, limit: limit === null ? 0 : limit + 1, links };
+  const r = await exec("node", ["-e", SEARCH_SCRIPT, JSON.stringify(job)]).catch(() => null);
+  if (!r || r.code !== 0) return null;
+  let result;
+  try { result = JSON.parse(r.stdout || "{}"); } catch { return null; }
+  if (!result || typeof result !== "object" || Array.isArray(result)) return null;
+  const out = new Map();
+  for (const path of paths) {
+    const value = result[path];
+    if (!value || !Array.isArray(value.rows)) out.set(path, { error: value?.error || "无法列出此文件夹" });
+    else out.set(path, { entries: value.rows.map(([name, dir]) => ({ name, dir: Boolean(dir) })) });
+  }
+  return out;
+}
+
 // Windows only: a folder and its first subfolders in one node call, as
 // { relativePath: [[name, isDirectory], ...] }, so the next expand needs no wait.
 export async function directoryTree(path, depth = TREE_DEPTH) {
@@ -146,11 +187,11 @@ export class FilesPanel extends View {
     // 挂在行上的任务会中途取消，可能留下复制了一半的文件。
     this.async = cx;
     this.entries = new Map(); this.folders = new Set(); this.pending = new Map(); this.watches = new Map(); this.marks = {};
-    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGES)?.at || 0;
+    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.rowRev = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGES)?.at || 0;
     this.look = appearance();
     this.lookKey = JSON.stringify(this.look);
     this.treeView = cx.new(TreeView, { chunks: [], panel: this, look: this.look });
-    this.search = new FileSearch(this, directory, cx);
+    this.search = new FileSearch(this, directory, cx, directoryMany);
     this.handle = cx.focus_handle();
     this.commands(cx);
     this.revision = shared(REVISION);
@@ -344,33 +385,45 @@ export class FilesPanel extends View {
     const context = this.context;
     cx.spawn(async () => { if (this.context === context) await this.readTree(path).catch(() => null); });
   }
-  async loadFolder(path, context, reusePrefetch = true) {
+  async loadFolder(path, context, reusePrefetch = true, preloaded = null) {
     if (!this.current(context) || !this.folders.has(path)) return false;
     const entries = this.entries, pending = this.pending, request = {};
     pending.set(path, request);
     try {
       // 预取只服务下一次展开；watch 点名要刷新的目录必须重新读取，否则刚移入的文件
       // 会被 10 秒内的旧列表盖掉，且不会再有事件来纠正。
-      let list = reusePrefetch ? this.takePrefetched(path) : null;
-      if (!list) {
-        list = await this.readTree(path, reusePrefetch ? TREE_DEPTH : 1).catch(() => null);
-        if (!this.current(context) || !this.folders.has(path)) return false;
+      let list;
+      if (preloaded) {
+        if (preloaded.error) throw new Error(preloaded.error);
+        list = preloaded.entries;
+      } else {
+        list = reusePrefetch ? this.takePrefetched(path) : null;
+        if (!list) {
+          list = await this.readTree(path, reusePrefetch ? TREE_DEPTH : 1).catch(() => null);
+          if (!this.current(context) || !this.folders.has(path)) return false;
+        }
+        if (!list) list = await directory(path, this.on);
       }
-      if (!list) list = await directory(path, this.on);
       if (entries !== this.entries || pending.get(path) !== request || !this.current(context) || !this.folders.has(path)) return false;
-      const used = this.entryCount - (this.entries.get(path)?.length || 0);
-      const next = list.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || collator.compare(a.name, b.name));
-      if (!same(this.entries.get(path), next)) { this.entries.set(path, next); this.entryCount = used + next.length; this.treeVersion++; }
-      if (list.length > next.length) this.limits.add(path); else this.limits.delete(path);
-      for (const child of [...this.folders]) if (child !== path && pathKey(dirname(child)) === pathKey(path) && !next.some(entry => entry.dir && joinPath(path, entry.name) === child)) {
-        for (const folder of [...this.folders]) if (contains(child, folder)) { this.folders.delete(folder); this.dropFolder(folder); }
-      }
-      this.limited = this.limits.size > 0;
-      return true;
+      return this.applyListing(path, list, context);
     } catch (error) {
       if (entries === this.entries && pending.get(path) === request && this.current(context)) throw error;
       return false;
     } finally { if (pending.get(path) === request) pending.delete(path); }
+  }
+  // Store a folder's listing (sorted, budgeted). Split out of loadFolder so a
+  // prefetch hit can be applied synchronously from toggle, in one render.
+  applyListing(path, list, context) {
+    if (!this.current(context) || !this.folders.has(path)) return false;
+    const used = this.entryCount - (this.entries.get(path)?.length || 0);
+    const next = list.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || collator.compare(a.name, b.name));
+    if (!same(this.entries.get(path), next)) { this.entries.set(path, next); this.entryCount = used + next.length; this.treeVersion++; }
+    if (list.length > next.length) this.limits.add(path); else this.limits.delete(path);
+    for (const child of [...this.folders]) if (child !== path && pathKey(dirname(child)) === pathKey(path) && !next.some(entry => entry.dir && joinPath(path, entry.name) === child)) {
+      for (const folder of [...this.folders]) if (contains(child, folder)) { this.folders.delete(folder); this.dropFolder(folder); }
+    }
+    this.limited = this.limits.size > 0;
+    return true;
   }
   refresh(cx, options = {}) {
     const loc = this.location(), context = loc.key;
@@ -384,6 +437,8 @@ export class FilesPanel extends View {
       this.refreshAgain = null; this.treeVersion++; this.selectedFile = null; this.agentTarget = null;
       this.closingKeys = new Set(); this.exitTimer = null; this.fresh = new Set(); this.revealPath = null;
       this.manualWidthSpace = null; this.lastRequestedWidth = null; this.resizePending = null; this.fitSignature = null; this.fitCause = "user";
+      // 清理已关闭空间的工作区映射；放在上下文变化时，不再每帧跑。
+      prune();
     }
     if (changedContext || this.search.active && (!options.paths || options.paths.size || options.search)) this.search.refresh(cx);
     this.watchConfig(loc.space, loc.entry?.file, cx);
@@ -430,19 +485,47 @@ export class FilesPanel extends View {
         for (const folder of this.folders) canonical.set(pathKey(folder), folder);
         const queue = [...(options.paths || this.folders)], listing = queue.length > 0;
         let readError = null;
-        await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
-          while (queue.length && generation === this.generation) {
-            const path = canonical.get(pathKey(queue.shift())), root = path === undefined ? null : rootOf(path, roots);
-            if (path === undefined || !this.folders.has(path)) continue;
-            if (!root || root.exists === false) { this.dropFolder(path); continue; }
+        const targets = [];
+        for (const raw of queue) {
+          const path = canonical.get(pathKey(raw));
+          if (path === undefined || !this.folders.has(path)) continue;
+          const root = rootOf(path, roots);
+          if (!root || root.exists === false) { this.dropFolder(path); continue; }
+          targets.push(path);
+        }
+        // 定时兜底刷新没有定向路径：Windows 本地把全部已展开目录分批交给 node，
+        // 一次进程读多个目录。node 不可用时仍走逐目录读取。
+        let batched = null;
+        if (!options.paths && targets.length > 1) {
+          batched = new Map();
+          for (let i = 0; i < targets.length && generation === this.generation; i += 64) {
+            const part = await directoryMany(targets.slice(i, i + 64), this.on, PER_FOLDER, true).catch(() => null);
+            if (!part) { batched = null; break; }
+            for (const [path, value] of part) batched.set(path, value);
+          }
+        }
+        const failed = (path, root, error) => {
+          if (this.dropFolder(path)) this.treeVersion++;
+          if (root && path === root.path) readError = error.message || String(error);
+          else if (this.folders.delete(path)) this.treeVersion++;
+        };
+        if (batched) {
+          for (const path of targets) {
+            if (generation !== this.generation) break;
+            // 预取只服务下一次展开（toggle）；刷新一律重新读取，否则删除/移动后
+            // 会拿 10 秒内的旧列表，行要等预取过期才消失。
+            try { await this.loadFolder(path, context, false, batched.get(path)); }
+            catch (error) { if (generation !== this.generation) break; failed(path, rootOf(path, roots), error); }
+          }
+        } else await Promise.all(Array.from({ length: Math.min(4, targets.length) }, async () => {
+          while (targets.length && generation === this.generation) {
+            const path = targets.shift(), root = rootOf(path, roots);
             // 预取只服务下一次展开（toggle）；刷新一律重新读取，否则删除/移动后
             // 会拿 10 秒内的旧列表，行要等预取过期才消失。
             try { await this.loadFolder(path, context, false); }
             catch (error) {
               if (generation !== this.generation) return;
-              if (this.dropFolder(path)) this.treeVersion++;
-              if (path === root.path) readError = error.message || String(error);
-              else if (this.folders.delete(path)) this.treeVersion++;
+              failed(path, root, error);
             }
           }
         }));
@@ -451,7 +534,9 @@ export class FilesPanel extends View {
         if (generation !== this.generation) return;
         if (listing) this.error = readError;
         if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
-        this.refreshGit(cx, generation, context, roots, loc);
+        // 真正的变更（定向刷新、watch、git 标记重算）立即重跑 status；只有定时
+        // 兜底轮次受 TTL 约束，否则 10 秒轮询等于每轮都跑一次 git status。
+        this.refreshGit(cx, generation, context, roots, loc, Boolean(options.paths?.size || options.git || options.describe || options.recover));
       } catch (error) { if (this.current(context) && generation === this.generation) this.error = error.message || String(error); }
       finally {
         if (generation === this.generation && this.loading === context) {
@@ -465,14 +550,14 @@ export class FilesPanel extends View {
     });
   }
   // git 标记只是装饰。单独在后台算，刷新队列不再等 git status 完成。
-  refreshGit(cx, generation, context, roots, loc) {
+  refreshGit(cx, generation, context, roots, loc, force = false) {
     cx.spawn(async cx => {
       try {
         const marks = {};
         const tops = [...new Set(roots.map(f => f.top).filter(Boolean))];
         for (const cwd of tops) {
           let cached = this.gitCache.get(cwd);
-          const remaining = cached ? 2000 - (Date.now() - cached.at) : 0;
+          const remaining = cached ? (force ? 2000 : 30000) - (Date.now() - cached.at) : 0;
           if (remaining <= 0) {
             const status = await exec("git", [...READ, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"], { cwd, on: loc.on }).catch(() => null);
             if (generation !== this.generation || !this.current(context)) return;
@@ -513,7 +598,12 @@ export class FilesPanel extends View {
     } else {
       this.revealPath = path;
       this.folders.add(path);
-      if (!this.entries.has(path) && !this.pending.has(path)) {
+      // 预取命中时直接应用列表：展开只画一次，不先画“正在加载…”再替换。
+      const prefetched = this.takePrefetched(path);
+      if (prefetched) {
+        this.applyListing(path, prefetched, this.context);
+        this.prefetch(path, cx);
+      } else if (!this.entries.has(path) && !this.pending.has(path)) {
         const context = this.context, pending = this.pending;
         cx.spawn(async cx => {
           let completed = false;
@@ -675,32 +765,48 @@ export class FilesPanel extends View {
     if (this.revealPath) {
       const previous = new Set((this.rowModel || []).map(row => row.key));
       this.fresh = new Set(rows.filter(row => (row.path && contains(this.revealPath, row.path) || row.key === `empty-${this.revealPath}`) && !previous.has(row.key)).map(row => row.key));
-      rows = visibleRows(this);
+      // 直接标在已建好的行上，省掉第二次 visibleRows。
+      for (const row of rows) if (this.fresh.has(row.key)) row.fresh = true;
     }
     rows = retainClosingRows(this.rowModel || [], rows, this.closingKeys);
-    this.rowModel = rows;
-    const count = Math.ceil(rows.length / CHUNK_SIZE), previous = this.chunks;
-    const retained = new Map(previous.map(chunk => [chunk.id, chunk])), chunks = [];
-    for (let index = 0; index < count; index++) {
-      const part = rows.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE), key = JSON.stringify([part, look]);
-      const id = part[0].id, data = { rows: part, panel: this, look }, chunk = retained.get(id);
-      if (!chunk) chunks.push({ id, entity: cx.new(RowChunk, data), key });
-      else {
-        if (chunk.key !== key) { chunk.entity.set_props(data); chunk.key = key; }
-        chunks.push(chunk); retained.delete(id);
-      }
+    const previousRows = new Map((this.rowModel || []).map(row => [row.key, row]));
+    for (const row of rows) {
+      const old = previousRows.get(row.key);
+      if (old && sameRow(old, row)) row.rev = old.rev;
+      else row.rev = ++this.rowRev;
     }
-    for (const chunk of retained.values()) chunk.entity.release();
+    this.rowModel = rows;
+    // 分块按首行 key 粘滞：展开/收起只改受影响的那一块，下方 chunk 保持
+    // 同一实体和内容，不再因为行号整体位移而重建整棵树。
+    const previous = this.chunks, starts = new Map(previous.map(chunk => [chunk.startKey, chunk]));
+    const chunks = [], used = new Set();
+    let part = [], startKey = rows[0]?.key;
+    const flush = () => {
+      if (!part.length) return;
+      const key = `${lookKey}\0${part.map(row => row.rev).join(",")}`, data = { rows: part, panel: this, look };
+      const chunk = starts.get(startKey);
+      if (chunk) {
+        if (chunk.key !== key) { chunk.entity.set_props(data); chunk.key = key; }
+        used.add(chunk); chunks.push(chunk);
+      } else chunks.push({ startKey, entity: cx.new(RowChunk, data), key });
+      part = [];
+    };
+    for (const row of rows) {
+      if (part.length && (part.length >= CHUNK_SIZE || (row.key !== startKey && starts.has(row.key)))) { flush(); startKey = row.key; }
+      part.push(row);
+    }
+    flush();
+    for (const chunk of previous) if (!used.has(chunk)) chunk.entity.release();
     this.chunks = chunks;
     this.fresh.clear();
     if (lookChanged || chunks.length !== previous.length || chunks.some((chunk, i) => chunk !== previous[i])) this.treeView.set_props({ chunks: chunks.map(chunk => chunk.entity), panel: this, look });
     this.scheduleFit(cx, this.fitCause || "background"); this.fitCause = "background";
   }
-  panelTitle() { const cwd = this.location().cwd || this.root; return cwd ? basename(cwd) : "文件"; }
-  scheduleFit(cx, cause = "background") {
+  panelTitle(loc = this.location()) { const cwd = loc.cwd || this.root; return cwd ? basename(cwd) : "文件"; }
+  scheduleFit(cx, cause = "background", loc = this.location()) {
     const fit = props()?.fit;
     if (!fit?.node || this.file) return;
-    const signature = JSON.stringify([this.treeVersion, this.panelTitle(), metrics(), viewport(), zoom(), fit]);
+    const signature = JSON.stringify([this.treeVersion, this.panelTitle(loc), metrics(), viewport(), zoom(), fit]);
     if (signature === this.fitSignature && cause !== "user") return;
     this.fitSignature = signature;
     const token = { context: this.context, cause: cause === "user" || this.fitTimer?.cause === "user" ? "user" : "background" };
@@ -710,7 +816,7 @@ export class FilesPanel extends View {
       this.fitTimer = null;
       const tree = layout();
       if (!findNode(tree, fit.node)) return;
-      const desired = fittedWidth(panelWidth(this.rowModel || [], this.panelTitle(), metrics(), this.location().browsing ? 4 : 3), fit, tree, viewport(), zoom());
+      const desired = fittedWidth(panelWidth(this.rowModel || [], this.panelTitle(loc), metrics(), loc.browsing ? 4 : 3), fit, tree, viewport(), zoom());
       if (!shouldFit(desired, this.panelSize.width / zoom(), token.cause)) return;
       this.lastRequestedWidth = desired; this.resizePending = token;
       run("layout.resize", { id: fit.node, px: desired });
@@ -748,7 +854,7 @@ export class FilesPanel extends View {
   }
   renderPanel(cx) {
     const loc = this.location();
-    this.scheduleFit(cx);
+    this.scheduleFit(cx, "background", loc);
     const activeRoot = rootOf(loc.cwd, this.rootInfo || this.workspace?.folders || [])?.path;
     const look = appearance(), { colors: t, font } = look;
     if (loc.key !== this.context || this.revision !== shared(REVISION) || activeRoot !== this.activeRoot || this.treeSignature !== JSON.stringify([this.treeVersion, activeRoot, look]) || this.code && this.previewStyle !== JSON.stringify(sourceStyle())) this.scheduleSync(cx);

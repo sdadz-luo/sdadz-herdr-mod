@@ -505,8 +505,12 @@
  }
 --- a/main.js
 +++ b/main.js
-@@ -5,7 +5,7 @@
- import { prune, basename, relativePath } from "./roots.js";
+@@ -2,10 +2,10 @@
+ import { v_flex, h_flex, InputState, Input } from "gpui-base";
+ import { props, shared, setShared, run, openOverlay, closeOverlay, pickFolder, window as appWindow } from "herdr";
+ import { FilesPanel } from "./workspace.js";
+-import { prune, basename, relativePath } from "./roots.js";
++import { basename, relativePath } from "./roots.js";
  import { workspaceSnapshot, changeRoots } from "./config.js";
  import { appearance } from "./appearance.js";
 -import { CLIPBOARD, menuItems, menuLayout, ensureTarget, insertReference, insertWorkspaceContext, paste, createEntry, renameEntry, trashEntry, reveal, changed } from "./actions.js";
@@ -576,6 +580,14 @@
    }
    render(cx) {
      if (this.role === "preview") return this.renderPreview(cx);
+@@ -183,7 +184,6 @@
+     if (this.role === "drag") return renderDrag(this, cx);
+     if (this.role === "menu") return this.renderMenu(cx);
+     if (this.role === "dialog") return this.renderDialog(cx);
+-    prune();
+     return this.renderPanel(cx);
+   }
+   close() { this.closed = true; this.input?.release(); super.close(); }
 --- a/metrics.js
 +++ b/metrics.js
 @@ -2,7 +2,7 @@
@@ -746,16 +758,61 @@
  export async function reloadWorkspace(id, current = () => true) {
 --- a/search.js
 +++ b/search.js
-@@ -103,7 +103,7 @@
+@@ -48,18 +48,28 @@
+ }
+ 
+ // Use the tree's listing policy, but never its expanded-only cache or entry caps.
+-export async function searchFiles(roots, on, query, list, current = () => true) {
++// listMany, when given, lists a whole batch in one process (Windows: node instead
++// of one PowerShell per folder); null from it falls back to list().
++export async function searchFiles(roots, on, query, list, current = () => true, listMany = null) {
+   query = fold(query.trim());
+   const terms = query.split(/\s+/), fuzzy = /^[\p{L}\p{N}]{2,}$/u.test(query) ? [...query] : null;
+   const matches = [], errors = [];
+   let failures = 0, scanLimited = false, scanned = 0, next = 0;
+   const queue = query ? roots.map(root => ({ root: root.path, path: root.path, relative: "", depth: 0 })) : [];
+   scan: while (next < queue.length && next < SEARCH_FOLDER_LIMIT && scanned < SEARCH_SCAN_LIMIT && current()) {
+-    const batch = queue.slice(next, Math.min(next + 4, SEARCH_FOLDER_LIMIT));
++    const batch = queue.slice(next, Math.min(next + (listMany ? 8 : 4), SEARCH_FOLDER_LIMIT));
+     next += batch.length;
+     // The existing directory helper returns at most the given limit plus one.
+     const remaining = SEARCH_SCAN_LIMIT - scanned;
+-    const listings = await Promise.all(batch.map(async folder => {
++    let listings = null;
++    if (listMany) {
++      const many = await listMany(batch.map(folder => folder.path), on, remaining).catch(() => null);
++      if (many) listings = batch.map(folder => {
++        const value = many.get(folder.path);
++        return Array.isArray(value?.entries) ? { folder, entries: value.entries } : { folder, error: value?.error || "无法列出此文件夹" };
++      });
++    }
++    if (!listings) listings = await Promise.all(batch.map(async folder => {
+       try { return { folder, entries: await list(folder.path, on, remaining) }; }
+       catch (error) { return { folder, error: error.message || String(error) }; }
+     }));
+@@ -101,9 +111,9 @@
+ }
+ 
  export class FileSearch {
-   constructor(panel, list, cx) {
-     this.panel = panel; this.list = list; this.query = ""; this.results = []; this.errors = []; this.failures = 0; this.at = 0;
+-  constructor(panel, list, cx) {
+-    this.panel = panel; this.list = list; this.query = ""; this.results = []; this.errors = []; this.failures = 0; this.at = 0;
 -    this.input = InputState.new({ placeholder: "Find files by path" });
++  constructor(panel, list, cx, listMany = null) {
++    this.panel = panel; this.list = list; this.listMany = listMany; this.query = ""; this.results = []; this.errors = []; this.failures = 0; this.at = 0;
 +    this.input = InputState.new({ placeholder: "按路径查找文件" });
      this.handle = cx.focus_handle();
      this.scroll = VirtualListScrollHandle.new();
      this.input.on("change", (_event, cx) => this.setQuery(this.input.value(), cx));
-@@ -160,9 +160,9 @@
+@@ -131,7 +141,7 @@
+     cx.timer.after(180, cx => {
+       if (!current()) return;
+       cx.spawn(async cx => {
+-        const result = await searchFiles(roots, on, query, this.list, current);
++        const result = await searchFiles(roots, on, query, this.list, current, this.listMany);
+         if (!result || !current()) return;
+         Object.assign(this, result); this.busy = false;
+         this.scroll.scroll_to_item(0); cx.notify();
+@@ -160,9 +170,9 @@
    renderInput(t) {
      return h_flex().id("files-search-bar").flex_none().min_w(0).px(8).py(6).gap(6).items_center()
        .track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx))
@@ -767,7 +824,7 @@
    }
    renderResults(t) {
      const results = this.results, selected = results[this.at]?.key, labels = rootContexts(this.roots || []), multiple = labels.size > 1;
-@@ -176,13 +176,13 @@
+@@ -176,13 +186,13 @@
        details.push(`Search examines up to ${SEARCH_SCAN_LIMIT} entries in ${SEARCH_FOLDER_LIMIT} folders.`);
      }
      if (this.failures) incomplete.push(`${this.failures} ${this.failures === 1 ? "folder unavailable" : "folders unavailable"}`);
@@ -785,7 +842,7 @@
            const name = basename(result.path), showRoot = multiple || counts.get(fold(name)) > 1;
 --- a/tree.js
 +++ b/tree.js
-@@ -1,8 +1,33 @@
+@@ -1,8 +1,44 @@
 -import { View, div, svg } from "gpui-kit";
 +import { View, div, svg, image } from "gpui-kit";
  import { v_flex, h_flex } from "gpui-base";
@@ -799,20 +856,31 @@
 +const opened = id => id.endsWith("_light") ? `${id.slice(0, -6)}-open_light` : `${id}-open`;
 +const lookup = (table, key, dark) => (dark ? undefined : ICONS.light[table][key]) ?? ICONS[table][key];
 +
++// 每行每帧都要查图标；同一路径的匹配结果固定，缓存后大目录滚动不再重复
++// 做小写、分段和表查找。深色/展开状态各算一个键。
++const iconCache = new Map();
 +function iconFile(path, dir, open, dark) {
++  const cacheKey = `${dark ? 1 : 0}${dir ? 1 : 0}${open ? 1 : 0}\0${path}`;
++  const hit = iconCache.get(cacheKey);
++  if (hit !== undefined) return hit;
 +  // 根目录与工作区路径来自不同来源，统一成 / 再分段，否则 Windows 下整条路径会被当成一个名字。
 +  const parts = path.toLowerCase().replace(/\\/g, "/").split("/"), name = parts[parts.length - 1];
 +  const table = dir ? "folderNames" : "fileNames";
 +  const find = key => lookup(table, key, dark) ?? (dir ? lookup(table, bare(key), dark) : undefined);
 +  let id;
 +  for (let i = 0; !id && i < parts.length - 1; i++) id = find(parts.slice(i).join("/"));
++  let result;
 +  if (dir) {
 +    id ??= find(name) ?? ICONS.folder;
-+    return `mods/files-plus/icons/${open ? opened(id) : id}.svg`;
++    result = `mods/files-plus/icons/${open ? opened(id) : id}.svg`;
++  } else {
++    id ??= lookup(table, name, dark);
++    for (let dot = name.indexOf("."); !id && dot !== -1; dot = name.indexOf(".", dot + 1)) id = lookup("fileExtensions", name.slice(dot + 1), dark);
++    result = `mods/files-plus/icons/${id ?? ICONS.file}.svg`;
 +  }
-+  id ??= lookup(table, name, dark);
-+  for (let dot = name.indexOf("."); !id && dot !== -1; dot = name.indexOf(".", dot + 1)) id = lookup("fileExtensions", name.slice(dot + 1), dark);
-+  return `mods/files-plus/icons/${id ?? ICONS.file}.svg`;
++  if (iconCache.size > 4000) iconCache.clear();
++  iconCache.set(cacheKey, result);
++  return result;
 +}
 +
  export const CHUNK_SIZE = 100;
@@ -820,7 +888,7 @@
  export const FOLDER_MOTION = { duration: 250, easing: "ease-out" };
  
  export function retainClosingRows(previous, rows, closingKeys) {
-@@ -24,7 +49,7 @@
+@@ -24,7 +60,7 @@
    const walk = (prefix, root, depth) => {
      if (depth > 40) return;
      const list = state.entries.get(prefix);
@@ -829,7 +897,7 @@
      for (const entry of list) {
        const path = joinPath(prefix, entry.name), open = state.folders.has(path);
        out.push({ key: path, id: `file-${path}`, path, root, depth, kind: entry.dir ? "dir" : "file", name: entry.name,
-@@ -35,13 +60,13 @@
+@@ -35,13 +71,13 @@
    if (state.workspace) for (const folder of state.rootInfo || state.workspace.folders) {
      const path = folder.path, open = state.folders.has(path), missing = folder.exists === false;
      out.push({ key: `root-${path}`, id: `root-${path}`, path, root: path, depth: 0, kind: "root", name: label(folder),
@@ -846,7 +914,7 @@
    return out;
  }
  
-@@ -66,26 +91,33 @@
+@@ -66,26 +102,33 @@
    }
    render() {
      const { rows, panel, look } = this.data;
@@ -884,7 +952,7 @@
          .child(div().min_w(0).truncate().when(!row.detail, el => el.flex_1()).child(row.name))
          .when(Boolean(row.detail), el => el.child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(row.detail)))
          .when(Boolean(row.mark), el => el.child(div().text_size(12).text_color(row.mark === "A" ? t.ansi2 : row.mark === "D" || row.mark === "U" ? t.ansi1 : t.ansi3).child(row.mark)));
-@@ -100,6 +132,8 @@
+@@ -100,6 +143,8 @@
      const { chunks, panel, look } = this.data;
      return v_flex().id("files-tree").track_focus(panel.handle).w_full().min_w(0).flex_1().min_h(0).overflow_y_scrollbar().p(6)
        .on_mouse_down("right", (event, cx) => { if (!panel.workspace && panel.root) panel.menu(panel.root, "dir", panel.root, event, cx); })
@@ -901,12 +969,12 @@
  import { spaces, panes, terminals, focused, exec, readTextFile, watchFolder, checking, nextCommand, window as appWindow, props, shared, setShared, run, openOverlay, layout, notify, pickFolder } from "herdr";
 -import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, READ } from "./roots.js";
 -import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, menuLayout, menuItems } from "./actions.js";
-+import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, pathKey, READ } from "./roots.js";
++import { workspaceOf, describeRoots, reloadWorkspace, dirname, basename, joinPath, label, shortPath, rootOf, relativePath, contains, pathKey, prune, READ } from "./roots.js";
 +import { captureTarget, captureWorkspaceContext, insertReference, installed, REVISION, CHANGES, menuLayout, menuItems, copyDropped, changed, psQuote } from "./actions.js";
  import { appearance, sourceStyle } from "./appearance.js";
  import { visibleRows, retainClosingRows, TreeView, RowChunk, CHUNK_SIZE, FOLDER_MOTION } from "./tree.js";
  import { metrics, calibrationProbe, viewport, zoom, dialogLayout } from "./metrics.js";
-@@ -16,12 +16,32 @@
+@@ -16,12 +16,51 @@
  import { browsingFolder, setBrowsingFolder } from "./browsing.js";
  
  const PER_FOLDER = 500, TOTAL = 5000;
@@ -925,9 +993,28 @@
 +  "function walk(dir,level,key){const rows=list(dir);out[key]=rows;if(!rows||level<=1)return;let n=0;for(const [name,isDir] of rows){if(!isDir)continue;if(n++>=spread)break;walk(path.join(dir,name),level-1,key?key+'/'+name:name)}}",
 +  "walk(root,depth,'');process.stdout.write(JSON.stringify(out));",
 +].join("");
++// 搜索最多扫 256 个目录；Windows 上每个目录起一次 PowerShell 要约 350ms，
++// 一批目录交给一次 node 调用，失败时调用方回退逐目录读取。
++const SEARCH_SCRIPT = [
++  "const fs=require('fs');",
++  "const job=JSON.parse(process.argv[1]),out={},links=job.links===true;",
++  "for(const dir of job.paths){",
++  "  let h;try{h=fs.opendirSync(dir)}catch(e){out[dir]={error:e.message};continue}",
++  "  const rows=[];",
++  "  try{for(;;){const e=h.readSync();if(!e)break;if(e.name==='.git')continue;if(job.limit&&rows.length>=job.limit)break;rows.push([e.name,links?e.isDirectory():e.isDirectory()&&!e.isSymbolicLink()])}}",
++  "  catch(e){out[dir]={error:e.message};continue}",
++  "  finally{try{h.closeSync()}catch{}}",
++  "  out[dir]={rows};",
++  "}",
++  "process.stdout.write(JSON.stringify(out));",
++].join("");
  const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html", md: "markdown" };
  const collator = globalThis.Intl?.Collator ? new globalThis.Intl.Collator() : { compare: (a, b) => a.localeCompare(b) };
  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
++// 行对象每次 syncTree 都重建；字段相同就沿用旧 revision，chunk 只比较
++// 短数字串，不再对整块行做 JSON.stringify。
++const ROW_FIELDS = ["id", "key", "kind", "name", "depth", "path", "root", "detail", "open", "selected", "mark", "missing", "fresh", "leaving", "error"];
++const sameRow = (a, b) => ROW_FIELDS.every(field => a[field] === b[field]);
  
  export function changedDirectories(paths, roots, expanded) {
    const directories = new Set(); let git = false, search = false;
@@ -939,7 +1026,7 @@
    for (const source of paths) for (const root of roots) {
      const base = [root.path, root.physical].filter(Boolean).find(path => contains(path, source));
      if (!base) continue;
-@@ -32,8 +52,8 @@
+@@ -32,8 +71,8 @@
      }
      git = true;
      if (!relative.split("/").includes(".git")) search = true;
@@ -950,7 +1037,7 @@
    }
    return { paths: directories, git, search };
  }
-@@ -67,18 +87,29 @@
+@@ -67,18 +106,51 @@
  export async function directory(path, on, limit = PER_FOLDER) {
    if (!on && appWindow().platform === "windows") {
      const take = limit === null ? "" : ` | Select-Object -First ${limit + 1}`;
@@ -972,6 +1059,28 @@
    return out;
 +}
 +
++// Windows only: list several folders in one node call, as a Map of
++// path -> { entries } or { error }. `links` keeps a symlinked folder as a
++// folder (the tree's prefetch does); search excludes it, as the PowerShell
++// listing does. Returns null when node cannot run, so the caller keeps the
++// per-folder directory() fallback.
++export async function directoryMany(paths, on, limit = PER_FOLDER, links = false) {
++  if (on || appWindow().platform !== "windows" || !paths.length) return null;
++  const job = { paths, limit: limit === null ? 0 : limit + 1, links };
++  const r = await exec("node", ["-e", SEARCH_SCRIPT, JSON.stringify(job)]).catch(() => null);
++  if (!r || r.code !== 0) return null;
++  let result;
++  try { result = JSON.parse(r.stdout || "{}"); } catch { return null; }
++  if (!result || typeof result !== "object" || Array.isArray(result)) return null;
++  const out = new Map();
++  for (const path of paths) {
++    const value = result[path];
++    if (!value || !Array.isArray(value.rows)) out.set(path, { error: value?.error || "无法列出此文件夹" });
++    else out.set(path, { entries: value.rows.map(([name, dir]) => ({ name, dir: Boolean(dir) })) });
++  }
++  return out;
++}
++
 +// Windows only: a folder and its first subfolders in one node call, as
 +// { relativePath: [[name, isDirectory], ...] }, so the next expand needs no wait.
 +export async function directoryTree(path, depth = TREE_DEPTH) {
@@ -983,7 +1092,7 @@
  }
  
  export class FilesPanel extends View {
-@@ -97,7 +128,7 @@
+@@ -97,7 +169,7 @@
          if (this.folderPicker !== request || !this.context || !path) return;
          if (setBrowsingFolder(loc.space, loc.on, path)) this.refresh(cx);
        } catch (error) {
@@ -992,7 +1101,7 @@
        } finally {
          if (this.folderPicker === request) { this.folderPicker = null; cx.notify(); }
        }
-@@ -111,8 +142,11 @@
+@@ -111,19 +183,32 @@
      this.refresh(cx); cx.notify();
    }
    initPanel(cx) {
@@ -1001,11 +1110,14 @@
 +    this.async = cx;
      this.entries = new Map(); this.folders = new Set(); this.pending = new Map(); this.watches = new Map(); this.marks = {};
 -    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map();
-+    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGES)?.at || 0;
++    this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.rowRev = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGES)?.at || 0;
      this.look = appearance();
      this.lookKey = JSON.stringify(this.look);
      this.treeView = cx.new(TreeView, { chunks: [], panel: this, look: this.look });
-@@ -122,8 +156,18 @@
+-    this.search = new FileSearch(this, directory, cx);
++    this.search = new FileSearch(this, directory, cx, directoryMany);
+     this.handle = cx.focus_handle();
+     this.commands(cx);
      this.revision = shared(REVISION);
      if (checking()) return;
      this.refresh(cx);
@@ -1026,7 +1138,7 @@
    }
    watch(path, cx) {
      if (this.on || this.watches.has(path)) return;
-@@ -182,7 +226,7 @@
+@@ -182,7 +267,7 @@
      const machine = target.active.terminal.includes("/") ? target.active.terminal.split("/")[0] : null;
      if (machine !== target.on || !spaces().some(space => space.id === target.space && space.machine === target.on)
        || !terminals().some(terminal => terminal.address === target.active.terminal && terminal.state === "live")) {
@@ -1035,7 +1147,7 @@
      }
      run("pane.focus", { terminal: target.active.terminal });
    }
-@@ -260,24 +304,65 @@
+@@ -260,32 +345,85 @@
      });
    }
    current(context, loc = this.location()) { return this.context === context && (this.role === "preview" ? context !== null : loc.key === context); }
@@ -1080,7 +1192,7 @@
 +    const context = this.context;
 +    cx.spawn(async () => { if (this.context === context) await this.readTree(path).catch(() => null); });
 +  }
-+  async loadFolder(path, context, reusePrefetch = true) {
++  async loadFolder(path, context, reusePrefetch = true, preloaded = null) {
      if (!this.current(context) || !this.folders.has(path)) return false;
      const entries = this.entries, pending = this.pending, request = {};
      pending.set(path, request);
@@ -1088,23 +1200,51 @@
 -      const list = await directory(path, this.on);
 +      // 预取只服务下一次展开；watch 点名要刷新的目录必须重新读取，否则刚移入的文件
 +      // 会被 10 秒内的旧列表盖掉，且不会再有事件来纠正。
-+      let list = reusePrefetch ? this.takePrefetched(path) : null;
-+      if (!list) {
-+        list = await this.readTree(path, reusePrefetch ? TREE_DEPTH : 1).catch(() => null);
-+        if (!this.current(context) || !this.folders.has(path)) return false;
++      let list;
++      if (preloaded) {
++        if (preloaded.error) throw new Error(preloaded.error);
++        list = preloaded.entries;
++      } else {
++        list = reusePrefetch ? this.takePrefetched(path) : null;
++        if (!list) {
++          list = await this.readTree(path, reusePrefetch ? TREE_DEPTH : 1).catch(() => null);
++          if (!this.current(context) || !this.folders.has(path)) return false;
++        }
++        if (!list) list = await directory(path, this.on);
 +      }
-+      if (!list) list = await directory(path, this.on);
        if (entries !== this.entries || pending.get(path) !== request || !this.current(context) || !this.folders.has(path)) return false;
-       const used = this.entryCount - (this.entries.get(path)?.length || 0);
-       const next = list.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || collator.compare(a.name, b.name));
-       if (!same(this.entries.get(path), next)) { this.entries.set(path, next); this.entryCount = used + next.length; this.treeVersion++; }
-       if (list.length > next.length) this.limits.add(path); else this.limits.delete(path);
+-      const used = this.entryCount - (this.entries.get(path)?.length || 0);
+-      const next = list.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || collator.compare(a.name, b.name));
+-      if (!same(this.entries.get(path), next)) { this.entries.set(path, next); this.entryCount = used + next.length; this.treeVersion++; }
+-      if (list.length > next.length) this.limits.add(path); else this.limits.delete(path);
 -      for (const child of [...this.folders]) if (child !== path && dirname(child) === path && !next.some(entry => entry.dir && joinPath(path, entry.name) === child)) {
-+      for (const child of [...this.folders]) if (child !== path && pathKey(dirname(child)) === pathKey(path) && !next.some(entry => entry.dir && joinPath(path, entry.name) === child)) {
-         for (const folder of [...this.folders]) if (contains(child, folder)) { this.folders.delete(folder); this.dropFolder(folder); }
-       }
-       this.limited = this.limits.size > 0;
-@@ -293,8 +378,9 @@
+-        for (const folder of [...this.folders]) if (contains(child, folder)) { this.folders.delete(folder); this.dropFolder(folder); }
+-      }
+-      this.limited = this.limits.size > 0;
+-      return true;
++      return this.applyListing(path, list, context);
+     } catch (error) {
+       if (entries === this.entries && pending.get(path) === request && this.current(context)) throw error;
+       return false;
+     } finally { if (pending.get(path) === request) pending.delete(path); }
++  }
++  // Store a folder's listing (sorted, budgeted). Split out of loadFolder so a
++  // prefetch hit can be applied synchronously from toggle, in one render.
++  applyListing(path, list, context) {
++    if (!this.current(context) || !this.folders.has(path)) return false;
++    const used = this.entryCount - (this.entries.get(path)?.length || 0);
++    const next = list.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || collator.compare(a.name, b.name));
++    if (!same(this.entries.get(path), next)) { this.entries.set(path, next); this.entryCount = used + next.length; this.treeVersion++; }
++    if (list.length > next.length) this.limits.add(path); else this.limits.delete(path);
++    for (const child of [...this.folders]) if (child !== path && pathKey(dirname(child)) === pathKey(path) && !next.some(entry => entry.dir && joinPath(path, entry.name) === child)) {
++      for (const folder of [...this.folders]) if (contains(child, folder)) { this.folders.delete(folder); this.dropFolder(folder); }
++    }
++    this.limited = this.limits.size > 0;
++    return true;
+   }
+   refresh(cx, options = {}) {
+     const loc = this.location(), context = loc.key;
+@@ -293,15 +431,36 @@
      if (context !== this.context) {
        this.context = context; this.spaceId = loc.space; this.root = loc.cwd; this.on = loc.on; this.workspace = loc.entry;
        this.entries = new Map(); this.folders = new Set(loc.entry ? loc.entry.folders.map(f => f.path) : loc.cwd ? [loc.cwd] : []);
@@ -1115,7 +1255,9 @@
        this.refreshAgain = null; this.treeVersion++; this.selectedFile = null; this.agentTarget = null;
        this.closingKeys = new Set(); this.exitTimer = null; this.fresh = new Set(); this.revealPath = null;
        this.manualWidthSpace = null; this.lastRequestedWidth = null; this.resizePending = null; this.fitSignature = null; this.fitCause = "user";
-@@ -302,6 +388,24 @@
++      // 清理已关闭空间的工作区映射；放在上下文变化时，不再每帧跑。
++      prune();
+     }
      if (changedContext || this.search.active && (!options.paths || options.paths.size || options.search)) this.search.refresh(cx);
      this.watchConfig(loc.space, loc.entry?.file, cx);
      if (this.loading === context) {
@@ -1140,7 +1282,7 @@
        const queued = this.refreshAgain;
        this.refreshAgain = !queued || !queued.paths || !options.paths ? { ...options, paths: undefined } : { ...options, paths: new Set([...queued.paths, ...options.paths]) };
        return;
-@@ -318,15 +422,22 @@
+@@ -318,31 +477,90 @@
          if (!same(roots, this.rootInfo)) this.treeVersion++;
          this.rootInfo = roots;
          this.syncWatches(cx);
@@ -1152,21 +1294,56 @@
 +        for (const folder of this.folders) canonical.set(pathKey(folder), folder);
          const queue = [...(options.paths || this.folders)], listing = queue.length > 0;
          let readError = null;
-         await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
-           while (queue.length && generation === this.generation) {
+-        await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+-          while (queue.length && generation === this.generation) {
 -            const path = queue.shift(), root = rootOf(path, roots);
 -            if (!this.folders.has(path)) continue;
-+            const path = canonical.get(pathKey(queue.shift())), root = path === undefined ? null : rootOf(path, roots);
-+            if (path === undefined || !this.folders.has(path)) continue;
-             if (!root || root.exists === false) { this.dropFolder(path); continue; }
+-            if (!root || root.exists === false) { this.dropFolder(path); continue; }
 -            try { await this.loadFolder(path, context); }
++        const targets = [];
++        for (const raw of queue) {
++          const path = canonical.get(pathKey(raw));
++          if (path === undefined || !this.folders.has(path)) continue;
++          const root = rootOf(path, roots);
++          if (!root || root.exists === false) { this.dropFolder(path); continue; }
++          targets.push(path);
++        }
++        // 定时兜底刷新没有定向路径：Windows 本地把全部已展开目录分批交给 node，
++        // 一次进程读多个目录。node 不可用时仍走逐目录读取。
++        let batched = null;
++        if (!options.paths && targets.length > 1) {
++          batched = new Map();
++          for (let i = 0; i < targets.length && generation === this.generation; i += 64) {
++            const part = await directoryMany(targets.slice(i, i + 64), this.on, PER_FOLDER, true).catch(() => null);
++            if (!part) { batched = null; break; }
++            for (const [path, value] of part) batched.set(path, value);
++          }
++        }
++        const failed = (path, root, error) => {
++          if (this.dropFolder(path)) this.treeVersion++;
++          if (root && path === root.path) readError = error.message || String(error);
++          else if (this.folders.delete(path)) this.treeVersion++;
++        };
++        if (batched) {
++          for (const path of targets) {
++            if (generation !== this.generation) break;
++            // 预取只服务下一次展开（toggle）；刷新一律重新读取，否则删除/移动后
++            // 会拿 10 秒内的旧列表，行要等预取过期才消失。
++            try { await this.loadFolder(path, context, false, batched.get(path)); }
++            catch (error) { if (generation !== this.generation) break; failed(path, rootOf(path, roots), error); }
++          }
++        } else await Promise.all(Array.from({ length: Math.min(4, targets.length) }, async () => {
++          while (targets.length && generation === this.generation) {
++            const path = targets.shift(), root = rootOf(path, roots);
 +            // 预取只服务下一次展开（toggle）；刷新一律重新读取，否则删除/移动后
 +            // 会拿 10 秒内的旧列表，行要等预取过期才消失。
 +            try { await this.loadFolder(path, context, false); }
              catch (error) {
                if (generation !== this.generation) return;
-               if (this.dropFolder(path)) this.treeVersion++;
-@@ -335,6 +446,28 @@
+-              if (this.dropFolder(path)) this.treeVersion++;
+-              if (path === root.path) readError = error.message || String(error);
+-              else if (this.folders.delete(path)) this.treeVersion++;
++              failed(path, root, error);
              }
            }
          }));
@@ -1175,7 +1352,9 @@
 +        if (generation !== this.generation) return;
 +        if (listing) this.error = readError;
 +        if (before !== this.treeVersion) { this.syncTree(cx); cx.notify(); }
-+        this.refreshGit(cx, generation, context, roots, loc);
++        // 真正的变更（定向刷新、watch、git 标记重算）立即重跑 status；只有定时
++        // 兜底轮次受 TTL 约束，否则 10 秒轮询等于每轮都跑一次 git status。
++        this.refreshGit(cx, generation, context, roots, loc, Boolean(options.paths?.size || options.git || options.describe || options.recover));
 +      } catch (error) { if (this.current(context) && generation === this.generation) this.error = error.message || String(error); }
 +      finally {
 +        if (generation === this.generation && this.loading === context) {
@@ -1189,14 +1368,15 @@
 +    });
 +  }
 +  // git 标记只是装饰。单独在后台算，刷新队列不再等 git status 完成。
-+  refreshGit(cx, generation, context, roots, loc) {
++  refreshGit(cx, generation, context, roots, loc, force = false) {
 +    cx.spawn(async cx => {
 +      try {
          const marks = {};
          const tops = [...new Set(roots.map(f => f.top).filter(Boolean))];
          for (const cwd of tops) {
-@@ -342,7 +475,7 @@
-           const remaining = cached ? 2000 - (Date.now() - cached.at) : 0;
+           let cached = this.gitCache.get(cwd);
+-          const remaining = cached ? 2000 - (Date.now() - cached.at) : 0;
++          const remaining = cached ? (force ? 2000 : 30000) - (Date.now() - cached.at) : 0;
            if (remaining <= 0) {
              const status = await exec("git", [...READ, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"], { cwd, on: loc.on }).catch(() => null);
 -            if (generation !== this.generation) return;
@@ -1204,7 +1384,7 @@
              cached = { at: Date.now(), text: status?.code === 0 ? status.stdout : cached?.text || "" };
              this.gitCache.set(cwd, cached);
            } else if (!this.gitTimer) {
-@@ -359,19 +492,10 @@
+@@ -359,19 +577,10 @@
            }
          }
          if (!this.current(context) || generation !== this.generation) return;
@@ -1227,7 +1407,19 @@
      });
    }
    toggle(path, cx) {
-@@ -395,7 +519,7 @@
+@@ -389,13 +598,18 @@
+     } else {
+       this.revealPath = path;
+       this.folders.add(path);
+-      if (!this.entries.has(path) && !this.pending.has(path)) {
++      // 预取命中时直接应用列表：展开只画一次，不先画“正在加载…”再替换。
++      const prefetched = this.takePrefetched(path);
++      if (prefetched) {
++        this.applyListing(path, prefetched, this.context);
++        this.prefetch(path, cx);
++      } else if (!this.entries.has(path) && !this.pending.has(path)) {
+         const context = this.context, pending = this.pending;
+         cx.spawn(async cx => {
            let completed = false;
            try { completed = await this.loadFolder(path, context); }
            catch (error) { if (this.current(context)) { completed = true; this.error = error.message || String(error); } }
@@ -1236,7 +1428,7 @@
          });
        }
      }
-@@ -408,17 +532,24 @@
+@@ -408,17 +622,24 @@
      const stack = props()?.previewStack, context = this.context, space = this.spaceId, on = this.on;
      const destination = options.temporary && stack ? "internal" : openLocation(shared(OPEN_LOCATION)), pane = focused()?.pane;
      const agent = this.agentTarget = this.target(path, "file", root);
@@ -1266,7 +1458,7 @@
          if (destination !== "internal") {
            const mod = editor ? "preview-plus" : "files-plus";
            const previewProps = { file: path, root, on, space, agent, ...(editor ? {} : { role: "preview" }) };
-@@ -427,13 +558,13 @@
+@@ -427,13 +648,13 @@
          } else if (editor) {
            const pinned = shared("preview-plus.pinned")?.[space];
            if (pinned && (pinned.file !== path || pinned.on !== on)) {
@@ -1282,14 +1474,15 @@
        }
        cx.notify();
      });
-@@ -456,12 +587,12 @@
+@@ -456,12 +677,12 @@
          if (text === null || text.includes("\0")) {
            changed = Boolean(this.code);
            this.code?.release(); this.code = null;
 -          this.fileError = text === null ? "This file is no longer available" : "Binary file, no text preview"; changed ||= this.fileError !== previousError; return;
-+          this.fileError = text === null ? "此文件已不可用" : "二进制文件，无文本预览"; changed ||= this.fileError !== previousError; return;
-         }
+-        }
 -        const value = text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text;
++          this.fileError = text === null ? "此文件已不可用" : "二进制文件，无文本预览"; changed ||= this.fileError !== previousError; return;
++        }
 +        const value = text.length > 400000 ? text.slice(0, 400000) + "\n…（文件已截断）" : text;
          if (this.code && this.previewText === value && this.previewStyle === JSON.stringify(sourceStyle())) return;
          this.previewText = value; changed = true; this.updatePreview();
@@ -1298,7 +1491,7 @@
        finally { if (changed && this.previewRequest === request && this.current(context)) cx.notify(); }
      });
    }
-@@ -476,7 +607,22 @@
+@@ -476,7 +697,22 @@
      this.context = JSON.stringify([p.file, p.on]);
      this.on = p.on ?? null;
      this.show(p.file, cx);
@@ -1322,7 +1515,7 @@
    }
    renderPreview(cx) {
      const { colors: t, font } = appearance();
-@@ -486,7 +632,7 @@
+@@ -486,7 +722,7 @@
      return v_flex().id("file-viewer").size_full().min_w(0).min_h(0).bg(t.background).text_color(t.foreground).font_family(font).text_size(13)
        .child(div().h(42).px(14).flex().items_center().flex_none().border_b(0.5).border_color(t.border)
          .child(div().truncate().tooltip(this.file).font_semibold().child(basename(this.file))))
@@ -1331,7 +1524,7 @@
    }
    target(path, kind, root) { return captureTarget(this.spaceId, path, kind, root, this.on, this.rootInfo?.find(folder => folder.path === root)?.physical || root); }
    menu(path, kind, root, event, cx) {
-@@ -496,6 +642,25 @@
+@@ -496,6 +732,25 @@
      if (context) target.workspaceContext = context;
      const geometry = menuLayout(menuItems(target), "", metrics(), viewport(), event.position, zoom());
      openOverlay({ mod: "files-plus", kind: "popup", ...geometry, props: { role: "menu", target, geometry, pointer: event.position } });
@@ -1357,16 +1550,80 @@
    }
    syncTree(cx, loc = this.location()) {
      const roots = this.rootInfo || this.workspace?.folders || [];
-@@ -531,7 +696,7 @@
+@@ -510,32 +765,48 @@
+     if (this.revealPath) {
+       const previous = new Set((this.rowModel || []).map(row => row.key));
+       this.fresh = new Set(rows.filter(row => (row.path && contains(this.revealPath, row.path) || row.key === `empty-${this.revealPath}`) && !previous.has(row.key)).map(row => row.key));
+-      rows = visibleRows(this);
++      // 直接标在已建好的行上，省掉第二次 visibleRows。
++      for (const row of rows) if (this.fresh.has(row.key)) row.fresh = true;
+     }
+     rows = retainClosingRows(this.rowModel || [], rows, this.closingKeys);
++    const previousRows = new Map((this.rowModel || []).map(row => [row.key, row]));
++    for (const row of rows) {
++      const old = previousRows.get(row.key);
++      if (old && sameRow(old, row)) row.rev = old.rev;
++      else row.rev = ++this.rowRev;
++    }
+     this.rowModel = rows;
+-    const count = Math.ceil(rows.length / CHUNK_SIZE), previous = this.chunks;
+-    const retained = new Map(previous.map(chunk => [chunk.id, chunk])), chunks = [];
+-    for (let index = 0; index < count; index++) {
+-      const part = rows.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE), key = JSON.stringify([part, look]);
+-      const id = part[0].id, data = { rows: part, panel: this, look }, chunk = retained.get(id);
+-      if (!chunk) chunks.push({ id, entity: cx.new(RowChunk, data), key });
+-      else {
++    // 分块按首行 key 粘滞：展开/收起只改受影响的那一块，下方 chunk 保持
++    // 同一实体和内容，不再因为行号整体位移而重建整棵树。
++    const previous = this.chunks, starts = new Map(previous.map(chunk => [chunk.startKey, chunk]));
++    const chunks = [], used = new Set();
++    let part = [], startKey = rows[0]?.key;
++    const flush = () => {
++      if (!part.length) return;
++      const key = `${lookKey}\0${part.map(row => row.rev).join(",")}`, data = { rows: part, panel: this, look };
++      const chunk = starts.get(startKey);
++      if (chunk) {
+         if (chunk.key !== key) { chunk.entity.set_props(data); chunk.key = key; }
+-        chunks.push(chunk); retained.delete(id);
+-      }
+-    }
+-    for (const chunk of retained.values()) chunk.entity.release();
++        used.add(chunk); chunks.push(chunk);
++      } else chunks.push({ startKey, entity: cx.new(RowChunk, data), key });
++      part = [];
++    };
++    for (const row of rows) {
++      if (part.length && (part.length >= CHUNK_SIZE || (row.key !== startKey && starts.has(row.key)))) { flush(); startKey = row.key; }
++      part.push(row);
++    }
++    flush();
++    for (const chunk of previous) if (!used.has(chunk)) chunk.entity.release();
+     this.chunks = chunks;
+     this.fresh.clear();
      if (lookChanged || chunks.length !== previous.length || chunks.some((chunk, i) => chunk !== previous[i])) this.treeView.set_props({ chunks: chunks.map(chunk => chunk.entity), panel: this, look });
      this.scheduleFit(cx, this.fitCause || "background"); this.fitCause = "background";
    }
 -  panelTitle() { const cwd = this.location().cwd || this.root; return cwd ? basename(cwd) : "Files"; }
-+  panelTitle() { const cwd = this.location().cwd || this.root; return cwd ? basename(cwd) : "文件"; }
-   scheduleFit(cx, cause = "background") {
+-  scheduleFit(cx, cause = "background") {
++  panelTitle(loc = this.location()) { const cwd = loc.cwd || this.root; return cwd ? basename(cwd) : "文件"; }
++  scheduleFit(cx, cause = "background", loc = this.location()) {
      const fit = props()?.fit;
      if (!fit?.node || this.file) return;
-@@ -569,8 +734,15 @@
+-    const signature = JSON.stringify([this.treeVersion, this.panelTitle(), metrics(), viewport(), zoom(), fit]);
++    const signature = JSON.stringify([this.treeVersion, this.panelTitle(loc), metrics(), viewport(), zoom(), fit]);
+     if (signature === this.fitSignature && cause !== "user") return;
+     this.fitSignature = signature;
+     const token = { context: this.context, cause: cause === "user" || this.fitTimer?.cause === "user" ? "user" : "background" };
+@@ -545,7 +816,7 @@
+       this.fitTimer = null;
+       const tree = layout();
+       if (!findNode(tree, fit.node)) return;
+-      const desired = fittedWidth(panelWidth(this.rowModel || [], this.panelTitle(), metrics(), this.location().browsing ? 4 : 3), fit, tree, viewport(), zoom());
++      const desired = fittedWidth(panelWidth(this.rowModel || [], this.panelTitle(loc), metrics(), loc.browsing ? 4 : 3), fit, tree, viewport(), zoom());
+       if (!shouldFit(desired, this.panelSize.width / zoom(), token.cause)) return;
+       this.lastRequestedWidth = desired; this.resizePending = token;
+       run("layout.resize", { id: fit.node, px: desired });
+@@ -569,14 +840,21 @@
      cx.timer.after(0, cx => {
        this.syncPending = false;
        const loc = this.location(), revision = shared(REVISION);
@@ -1384,7 +1641,14 @@
        if (this.code && this.previewStyle !== JSON.stringify(sourceStyle())) { this.updatePreview(); cx.notify(); }
      });
    }
-@@ -596,22 +768,22 @@
+   renderPanel(cx) {
+     const loc = this.location();
+-    this.scheduleFit(cx);
++    this.scheduleFit(cx, "background", loc);
+     const activeRoot = rootOf(loc.cwd, this.rootInfo || this.workspace?.folders || [])?.path;
+     const look = appearance(), { colors: t, font } = look;
+     if (loc.key !== this.context || this.revision !== shared(REVISION) || activeRoot !== this.activeRoot || this.treeSignature !== JSON.stringify([this.treeVersion, activeRoot, look]) || this.code && this.previewStyle !== JSON.stringify(sourceStyle())) this.scheduleSync(cx);
+@@ -596,22 +874,22 @@
        .on_mouse_move((event, cx) => dragMove(this, event, cx))
        .child(calibrationProbe(cx => { this.scheduleFit(cx); cx.notify(); }))
        .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().bg(t.background).border_b_1().border_color(t.border)
@@ -1411,7 +1675,7 @@
            .when(add, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)).active(s => s.bg(t.selected).text_color(t.foreground)).on_mouse_down("left", (_event, cx) => cx.stop_propagation())).on_click((_event, cx) => {
              if (!add) return;
              const root = entry?.folders[0]?.path || loc.terminalCwd || this.root;
-@@ -620,7 +792,7 @@
+@@ -620,7 +898,7 @@
              cx.stop_propagation();
            }).child(svg("mods/files-plus/plus.svg").size(14)))
          .when(Boolean(this.file), el => el.child(div().max_w(140).truncate().text_size(12).text_color(t.dim).tooltip(this.file).child(title)))
@@ -1420,7 +1684,7 @@
            .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
            .on_click((_event, cx) => {
              cx.stop_propagation();
-@@ -631,7 +803,7 @@
+@@ -631,7 +909,7 @@
        .when(!this.file, el => el.child(this.search.renderInput(t)).child(this.search.active ? this.search.renderResults(t) : this.treeView))
        .when(Boolean(this.file), el => el.child(v_flex().id("files-preview").flex_1().min_h(0)
          .child(this.code ? Editor.new(this.code).flex_1().min_h(0) : div().p(12).text_color(t.muted)

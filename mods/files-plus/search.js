@@ -48,18 +48,28 @@ function compareMatches(a, b) {
 }
 
 // Use the tree's listing policy, but never its expanded-only cache or entry caps.
-export async function searchFiles(roots, on, query, list, current = () => true) {
+// listMany, when given, lists a whole batch in one process (Windows: node instead
+// of one PowerShell per folder); null from it falls back to list().
+export async function searchFiles(roots, on, query, list, current = () => true, listMany = null) {
   query = fold(query.trim());
   const terms = query.split(/\s+/), fuzzy = /^[\p{L}\p{N}]{2,}$/u.test(query) ? [...query] : null;
   const matches = [], errors = [];
   let failures = 0, scanLimited = false, scanned = 0, next = 0;
   const queue = query ? roots.map(root => ({ root: root.path, path: root.path, relative: "", depth: 0 })) : [];
   scan: while (next < queue.length && next < SEARCH_FOLDER_LIMIT && scanned < SEARCH_SCAN_LIMIT && current()) {
-    const batch = queue.slice(next, Math.min(next + 4, SEARCH_FOLDER_LIMIT));
+    const batch = queue.slice(next, Math.min(next + (listMany ? 8 : 4), SEARCH_FOLDER_LIMIT));
     next += batch.length;
     // The existing directory helper returns at most the given limit plus one.
     const remaining = SEARCH_SCAN_LIMIT - scanned;
-    const listings = await Promise.all(batch.map(async folder => {
+    let listings = null;
+    if (listMany) {
+      const many = await listMany(batch.map(folder => folder.path), on, remaining).catch(() => null);
+      if (many) listings = batch.map(folder => {
+        const value = many.get(folder.path);
+        return Array.isArray(value?.entries) ? { folder, entries: value.entries } : { folder, error: value?.error || "无法列出此文件夹" };
+      });
+    }
+    if (!listings) listings = await Promise.all(batch.map(async folder => {
       try { return { folder, entries: await list(folder.path, on, remaining) }; }
       catch (error) { return { folder, error: error.message || String(error) }; }
     }));
@@ -101,8 +111,8 @@ export function rootContexts(roots) {
 }
 
 export class FileSearch {
-  constructor(panel, list, cx) {
-    this.panel = panel; this.list = list; this.query = ""; this.results = []; this.errors = []; this.failures = 0; this.at = 0;
+  constructor(panel, list, cx, listMany = null) {
+    this.panel = panel; this.list = list; this.listMany = listMany; this.query = ""; this.results = []; this.errors = []; this.failures = 0; this.at = 0;
     this.input = InputState.new({ placeholder: "按路径查找文件" });
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
@@ -131,7 +141,7 @@ export class FileSearch {
     cx.timer.after(180, cx => {
       if (!current()) return;
       cx.spawn(async cx => {
-        const result = await searchFiles(roots, on, query, this.list, current);
+        const result = await searchFiles(roots, on, query, this.list, current, this.listMany);
         if (!result || !current()) return;
         Object.assign(this, result); this.busy = false;
         this.scroll.scroll_to_item(0); cx.notify();

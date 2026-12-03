@@ -114,16 +114,18 @@ Herdr 会热重载 mod；个别情况下需要重启应用。
 - Windows 中文环境：中文路径归一化；`explorer.exe` 的退出码不可靠，
   「打开」不再误报失败；PowerShell 参数不再从命令行传入，含空格或引号的
   路径不会被截断。
-- files-plus：`node` 批量读取目录并预取；修复打开文件时的查重与点击丢失；
-  Material Icon Theme 图标；所有文件交给 preview-plus；从系统拖入即复制；
-  树内拖拽移动（同名自动改名）；变更后定向刷新，删除的条目立即消失；
-  watch 缺失时兜底刷新；随上游加入文件名搜索、浏览模式（不改变工作区根）、
-  把多根工作区路径粘贴进 agent 输入框。
-- preview-plus：GBK/GB18030 双向编辑；Markdown 默认源码；watch 事件去抖；
-  保留上游的 Mermaid 图表、Markdown 大纲、JSON/CSV 结构化预览、源码导航
-  （转到行/查找）和远程图片/PDF 本地副本预览。
-- git-changes：本地轮询改为 `watchFolder` 驱动，远程保留 10 秒轮询；合并上游
-  的菜单动作上下文修复（切换仓库后不会误操作）。
+- files-plus：`node` 批量读取目录并预取；搜索与兜底刷新也批量走 `node`；
+  修复打开文件时的查重与点击丢失；Material Icon Theme 图标；所有文件交给
+  preview-plus；从系统拖入即复制；树内拖拽移动（同名自动改名）；变更后定向
+  刷新，删除的条目立即消失；watch 缺失时兜底刷新；随上游加入文件名搜索、
+  浏览模式（不改变工作区根）、把多根工作区路径粘贴进 agent 输入框。
+- preview-plus：GBK/GB18030 双向编辑；Markdown 默认源码并延迟渲染；
+  watch 事件去抖；图片会话缓存与并发读取；草稿写入去抖；保留上游的
+  Mermaid 图表、Markdown 大纲、JSON/CSV 结构化预览、源码导航（转到行/查找）
+  和远程图片/PDF 本地副本预览。
+- git-changes：本地轮询改为 `watchFolder` 驱动，远程保留 10 秒轮询；watch
+  事件去抖，工作区文件事件不重读提交图；合并上游的菜单动作上下文修复
+  （切换仓库后不会误操作）。
 - tabs-graph：基于 Herdr 0.1.18 内置 tabs 重建，保留文件 / 更改面板开关，
   随内置版本获得 agent 标题跟随、滚轮切换与自动滚动。
 

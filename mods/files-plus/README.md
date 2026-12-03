@@ -83,6 +83,15 @@ Herdr 的文件树面板：文件夹树、多根工作区、文件名搜索、�
   每 5 分钟一次；内置只读预览改由 `watchFolder` 驱动，不再每 10 秒重读。
   watch 只是即时通道：实测 Herdr 的 `watchFolder` 在 mod 热重载过后会静默
   失效，而 `watches` 里仍有记录，所以不能把它当作唯一刷新来源。
+- **批量读取与渲染减负**：
+  - 搜索在 Windows 上改为一次 `node` 调用列一批目录（每批 8 个），不再每个
+    目录起一次 PowerShell；`node` 不可用时回退逐目录读取。
+  - 兜底刷新把全部已展开目录分批交给 `node`（每批 64 个），10 秒轮询从
+    「每个目录一个进程」降到「每轮一个进程」。`git status` 的缓存从 2 秒
+    放宽到 30 秒；定向刷新、watch 事件和 git 标记重算仍立即重跑。
+  - 行对象按字段比较沿用旧 revision，chunk 只比较短数字串；方向键和选中
+    变化不再对整块行做 `JSON.stringify`。图标匹配结果按路径缓存。
+  - `prune()` 移出每帧 render，只在上下文变化时清理已关闭空间。
 - **打开文件前查重**（`open-files.js`）：Windows 上改由 `node` 转发
   `hc connect`，请求以十六进制传参并保持 stdin 到收到回复为止。原实现用
   PowerShell 管道，PowerShell 会把命令行上的 JSON 当脚本重新解析，且 `hc`

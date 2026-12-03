@@ -47,7 +47,12 @@
    return div().id(id).h(icon ? 26 : 28).when(Boolean(icon), el => el.w(26)).when(!icon, el => el.px(8))
      .flex_none().flex().items_center().justify_center().rounded(6).text_size(12)
      .role("button").accessibility_label(title).disabled(!enabled).cursor_default()
-@@ -61,9 +78,9 @@
+@@ -57,16 +74,17 @@
+ export default class PreviewPlus extends View {
+   init(_props, cx) {
+     this.documents = new Map();
++    this.mediaCache = new Map();
+     this.wrap = localStorage.getItem("preview-plus.wrap") === "true";
      try {
        for (const draft of JSON.parse(localStorage.getItem("preview-plus.drafts") || "[]")) {
          if (typeof draft.file === "string" && typeof draft.base === "string" && typeof draft.text === "string")
@@ -58,8 +63,12 @@
 +    } catch { this.draftError = "无法读取已保存的草稿。"; }
      this.history = []; this.watchers = new Map(); this.watchErrors = new Map(); this.watchedFiles = new Set();
      this.handle = cx.focus_handle();
-     this.anchor = ""; this.contents = false; this.expanded = new Set([""]);
-@@ -74,9 +91,9 @@
+-    this.anchor = ""; this.contents = false; this.expanded = new Set([""]);
++    this.anchor = ""; this.contents = false; this.expanded = new Set([""]); this.expandedVersion = 0;
+     this.viewport = { width: 400, height: 500 }; this.zoom = null; this.page = 1; this.total = 0;
+     this.pan = { x: 0, y: 0 };
+     this.zoomInput = InputState.new({ value: "" });
+@@ -74,9 +92,9 @@
      this.zoomInput.on("change", (_event, cx) => { if (this.zoomEditing) { this.zoomDirty = true; cx.notify(); } });
      this.zoomInput.on("submit", (_event, cx) => this.applyZoomInput(cx));
      this.zoomInput.on("blur", (_event, cx) => { this.zoomEditing = false; this.applyZoomInput(cx); });
@@ -71,7 +80,7 @@
      this.findInput.on("change", (_event, cx) => {
        if (this.navigation === "find" && this.sourceReady()) { this.updateFind(true); cx.notify(); }
      });
-@@ -157,9 +174,9 @@
+@@ -157,9 +175,9 @@
    }
  
    updateEditor() {
@@ -83,7 +92,27 @@
      code.on("change", (_event, cx) => this.editorChanged(code, cx));
      this.codeStyle = JSON.stringify(style);
      if (this.navigation === "find") this.updateFind(false);
-@@ -188,7 +205,7 @@
+@@ -170,7 +188,18 @@
+     this.text = this.document.text = code.value(); this.confirmDiscard = false;
+     if (this.navigation === "find") this.updateFind(false);
+     if (this.dirty()) this.pin();
+-    this.persistDrafts(); cx.notify();
++    this.scheduleDrafts(cx); cx.notify();
++  }
++
++  // 每次击键都序列化全部草稿，对大文件很贵；合并成一次写入，关闭时仍同步落盘。
++  scheduleDrafts(cx) {
++    if (this.draftTimer) return;
++    const token = this.draftTimer = {};
++    cx.timer.after(400, () => {
++      if (this.draftTimer !== token) return;
++      this.draftTimer = null;
++      if (!this.closed) this.persistDrafts();
++    });
+   }
+ 
+   dirty(doc = this.document) { return Boolean(doc && doc.text !== doc.base); }
+@@ -188,7 +217,7 @@
    togglePin(cx) {
      if (!this.selected || this.owner.mode !== "paired") return;
      if (!this.pinned()) this.pin();
@@ -92,7 +121,7 @@
      else {
        const incoming = shared("preview-plus.target") || {};
        setShared("preview-plus.target", { ...incoming, [this.owner.spaceId]: { ...incoming[this.owner.spaceId], ...this.selected } });
-@@ -204,7 +221,7 @@
+@@ -204,19 +233,20 @@
      const machine = terminal?.includes("/") ? terminal.split("/")[0] : null;
      if (!terminal || machine !== agent.on || !spaces().some(space => space.id === agent.space && space.machine === agent.on)
        || !terminals().some(terminal => terminal.address === agent.active.terminal && terminal.state === "live")) {
@@ -101,8 +130,9 @@
      }
      run("pane.focus", { terminal: agent.active.terminal });
    }
-@@ -212,11 +229,11 @@
+ 
    persistDrafts() {
++    this.draftTimer = null;
      try {
        const drafts = [...this.documents.values()].filter(doc => this.dirty(doc) || doc.saving)
 -        .map(doc => ({ file: doc.file, base: doc.base, text: doc.text }));
@@ -115,7 +145,7 @@
    }
  
    setSource(source, cx) {
-@@ -273,7 +290,7 @@
+@@ -273,7 +303,7 @@
      if (!position.opening && (focus?.space !== position.space || focus?.tab !== position.tab)) {
        this.takePosition(); return;
      }
@@ -124,7 +154,15 @@
      this.takePosition();
      cx.notify();
    }
-@@ -348,7 +365,7 @@
+@@ -341,6 +371,7 @@
+ 
+   toggleJson(path, cx) {
+     if (this.expanded.has(path)) this.expanded.delete(path); else this.expanded.add(path);
++    this.expandedVersion++;
+     cx.notify();
+   }
+ 
+@@ -348,7 +379,7 @@
      this.markdownBlocks = staged.blocks; this.headings = staged.headings; this.imageWarning = staged.unavailable;
      this.markdownLook = JSON.stringify(look);
      if (this.anchor && !this.headings.some(h => h.slug === this.anchor)) {
@@ -133,7 +171,16 @@
      }
      this.watchTargets(this.selected.on ? [] : [this.selected.file, ...staged.files], cx);
    }
-@@ -384,9 +401,12 @@
+@@ -360,7 +391,7 @@
+     this.markdownBusy = true;
+     cx.spawn(async cx => {
+       try {
+-        const staged = await stageMarkdown(text || "", selected, look);
++        const staged = await stageMarkdown(text || "", selected, look, this.mediaCache);
+         if (!this.current(request) || this.markdownRequest !== token || this.text !== text) return;
+         if (JSON.stringify(appearance()) !== JSON.stringify(look)) { this.refreshMarkdown(cx); return; }
+         this.acceptMarkdown(staged, look, cx);
+@@ -384,9 +415,12 @@
      doc.saving = true; doc.saveError = null; this.confirmDiscard = false; this.persistDrafts(); cx.notify();
      cx.spawn(async cx => {
        try {
@@ -148,16 +195,19 @@
        finally {
          doc.saving = false; this.persistDrafts();
          if (!this.closed) cx.notify();
-@@ -421,7 +441,7 @@
+@@ -421,9 +455,9 @@
      if (!next) return;
      this.tree?.close();
      if (remember && this.selected) this.remember();
 -    this.selected = next; this.source = false; this.zoom = null; this.page = 1; this.total = 0;
 +    this.selected = next; this.source = kind(next.file) === "markdown"; this.zoom = null; this.page = 1; this.total = 0;
      this.navigation = null;
-     this.anchor = anchor; this.contents = false; this.expanded = new Set([""]);
+-    this.anchor = anchor; this.contents = false; this.expanded = new Set([""]);
++    this.anchor = anchor; this.contents = false; this.expanded = new Set([""]); this.expandedVersion++;
      this.load(cx, notify);
-@@ -450,8 +470,11 @@
+   }
+ 
+@@ -450,8 +484,11 @@
            if (localCopy) this.watchTargets([localCopy], cx);
          } else {
            const draft = !selected.on && this.documents.get(selected.file);
@@ -171,7 +221,7 @@
            catch (error) { if (!draft || !this.dirty(draft)) throw error; value = null; }
            if (!active()) return;
            if (draft && (this.dirty(draft) || draft.saving)) {
-@@ -459,15 +482,15 @@
+@@ -459,24 +496,26 @@
              this.text = draft.text; this.truncated = false;
              this.pin();
            } else {
@@ -190,7 +240,21 @@
                this.documents.set(selected.file, this.document);
              }
            }
-@@ -521,7 +544,7 @@
+-          if (type === "markdown") {
++          // Markdown 默认进源码模式：渲染用的图片和图表等真正切到预览时再
++          // stage，打开 .md 不再先跑一遍全部图表/图片。
++          if (type === "markdown" && !this.source) {
+             const text = this.text, look = appearance();
+-            const staged = await stageMarkdown(text, selected, look);
++            const staged = await stageMarkdown(text, selected, look, this.mediaCache);
+             if (!active()) return;
+             if (text === this.text) this.acceptMarkdown(staged, look, cx);
+-          } else if (richText(type)) this.refreshData();
++          } else if (richText(type) && !this.source) this.refreshData();
+           if (!active()) return;
+           this.updateEditor();
+         }
+@@ -521,7 +560,7 @@
          const doc = this.document, request = this.request;
          cx.spawn(async cx => {
            try {
@@ -199,7 +263,7 @@
              if (!this.current(request) || this.document !== doc) return;
              if (!this.dirty(doc) && !doc.saving && disk !== doc.base) { this.load(cx); return; }
              doc.external = disk !== doc.base;
-@@ -540,6 +563,18 @@
+@@ -540,6 +579,18 @@
        }
        if (this.loading) this.reloadPending = true; else this.load(cx);
      } else this.tree?.refresh(cx);
@@ -218,16 +282,33 @@
    }
  
    watchTargets(files, cx) {
-@@ -568,7 +603,7 @@
+@@ -562,13 +613,20 @@
+             if (this.closed || this.watchers.get(dir) !== token || !changed.length) return;
+             if (this.watchErrors.delete(dir)) cx.notify();
+             // A directory event can represent an atomic save or a folder rename.
+-            if (changed.some(path => {
++            const touched = new Set();
++            for (const path of changed) {
+               const value = pathKey(path);
+-              return [...this.watchedFiles].some(file => {
++              for (const file of this.watchedFiles) {
                  const canonical = pathKey(dirname(file) === dir ? `${physical}/${basename(file)}` : file), original = pathKey(file);
-                 return original === value || canonical === value || canonical.startsWith(value + "/");
-               });
+-                return original === value || canonical === value || canonical.startsWith(value + "/");
+-              });
 -            })) this.reload(cx);
-+            })) this.queueReload(cx);
++                if (original === value || canonical === value || canonical.startsWith(value + "/")) touched.add(file);
++              }
++            }
++            if (touched.size) {
++              // 内嵌图片变了：丢掉会话缓存，下一次 stage 重新读取。
++              const suffixes = [...touched].map(file => `\0${file}`);
++              for (const key of [...this.mediaCache.keys()]) if (suffixes.some(suffix => key.endsWith(suffix))) this.mediaCache.delete(key);
++              this.queueReload(cx);
++            }
              token.pending = watchFolder(dir);
            }
          } catch (error) {
-@@ -589,11 +624,11 @@
+@@ -589,11 +647,11 @@
        const link = resolveLink(this.selected.file, href);
        if (link.url) cx.open_url(link.url);
        else if (link.file && link.file !== this.selected.file) {
@@ -241,7 +322,16 @@
          if (this.anchor === link.anchor && !this.source) return;
          this.remember(); this.anchor = link.anchor; this.source = false; this.actionError = null; cx.notify();
        }
-@@ -731,78 +766,78 @@
+@@ -611,7 +669,7 @@
+       const previous = this.history.pop();
+       const same = this.selected?.file === previous.target.file && this.selected?.on === previous.target.on;
+       this.selected = previous.target; this.source = previous.source; this.zoom = previous.zoom; this.page = previous.page; this.total = 0;
+-      this.anchor = previous.anchor || ""; this.contents = previous.contents || false; this.expanded = new Set(previous.expanded || [""]);
++      this.anchor = previous.anchor || ""; this.contents = previous.contents || false; this.expanded = new Set(previous.expanded || [""]); this.expandedVersion++;
+       if (same && this.code) { this.actionError = null; this.setSource(this.source, cx); } else this.load(cx);
+     } else if (this.owner.mode === "paired") {
+       run("layout.select", { stack: this.owner.stack, child: "files-plus-tree" });
+@@ -731,78 +789,78 @@
        .on_key_down((event, cx) => this.keyDown(event, cx))
        .child(h_flex().id("preview-toolbar").h(42).flex_none().px(8).gap(2).items_center().border_b(0.5).border_color(colors.border)
          .when(Boolean(file) && panelFrame, el => el.child(button("preview-back", "←", colors, cx => this.back(cx))))
@@ -349,12 +439,12 @@
      if (this.media) {
        const size = this.mediaSize();
        const x = (this.viewport.width - size.width) / 2 + this.pan.x;
-@@ -830,7 +865,7 @@
+@@ -830,7 +888,7 @@
    }
  
    async close() {
 -    this.closed = true; this.request = null; this.watchTargets([], null); this.tree?.close(); this.releaseEditor(); this.zoomInput.release();
-+    this.closed = true; this.request = null; this.watchTargets([], null); this.tree?.close(); this.reloadTimer = null; this.releaseEditor(); this.zoomInput.release();
++    this.closed = true; this.request = null; this.draftTimer = null; this.watchTargets([], null); this.tree?.close(); this.reloadTimer = null; this.releaseEditor(); this.zoomInput.release();
      this.goInput.release(); this.findInput.release();
      this.persistDrafts(); await localStorage.flush();
    }
@@ -389,6 +479,97 @@
            .child(TextView.markdown(`preview-diagram-source-${index}`, block.text).selectable(true).scrollable(false).w_full());
          // The native scrollbar wrapper otherwise defaults to the full available height.
          return div().id(`preview-diagram-${index}`).w_full().h(block.media.height).flex_none().overflow_x_scrollbar()
+--- a/markdown.js
++++ b/markdown.js
+@@ -58,13 +58,32 @@
+   });
+ }
+ 
+-export async function stageMarkdown(text, target, look) {
++// At most `max` tasks in flight; the rest wait in call order.
++function limiter(max) {
++  let active = 0;
++  const waiting = [];
++  return async run => {
++    if (active >= max) await new Promise(resolve => waiting.push(resolve));
++    active++;
++    try { return await run(); }
++    finally { active--; if (waiting.length) waiting.shift()(); }
++  };
++}
++
++// One limiter for the whole mod: a theme change can start a second stage while
++// the first is still reading, and four processes at a time is the budget.
++const imageLimiter = limiter(4);
++
++// `cache` maps `${on}\0${file}` to a pending or resolved loadMedia(), so a
++// theme change reuses images already read in this session.
++export async function stageMarkdown(text, target, look, cache = null) {
+   const blocks = [], files = new Set(), staged = new Map();
+   const { headings, diagrams } = markdownStructure(text);
++  const images = imageReferences(text);
+   const events = [
+     ...headings.map(heading => ({ start: heading.start, end: heading.start, heading })),
+     ...diagrams.map(value => ({ ...value, diagram: true })),
+-    ...imageReferences(text).map(value => ({ ...value, start: value.imageStart, end: value.imageEnd, image: true })),
++    ...images.map(value => ({ ...value, start: value.imageStart, end: value.imageEnd, image: true })),
+   ].sort((a, b) => a.start - b.start || (a.heading ? -1 : 1));
+   let unavailable = false, cursor = 0;
+   let pendingHeading = null;
+@@ -72,6 +91,34 @@
+     if (end > cursor) { blocks.push({ text: text.slice(cursor, end), ...(pendingHeading ? { heading: pendingHeading } : {}) }); pendingHeading = null; }
+     cursor = end;
+   };
++  // Start image reads in document order, at most four at a time; the main
++  // loop awaits them in place, so one failure never blocks the other blocks.
++  const jobs = new Map(), keyOf = file => `${target.on ?? ""}\0${file}`;
++  const loadImage = link => {
++    const key = keyOf(link.file);
++    if (!jobs.has(key)) {
++      let job = cache?.get(key);
++      if (!job) {
++        job = imageLimiter(() => loadMedia({ ...target, file: link.file })).catch(error => ({ error }));
++        if (cache) {
++          cache.set(key, job);
++          if (cache.size > 200) cache.delete(cache.keys().next().value);
++          job.then(value => { if (value?.error && cache.get(key) === job) cache.delete(key); });
++        }
++      }
++      jobs.set(key, job);
++    }
++    return jobs.get(key);
++  };
++  for (const ref of images) {
++    try {
++      const link = resolveLink(target.file, ref.href);
++      if (!link.file || kind(link.file) !== "image") continue;
++      files.add(link.file);
++      if (target.on) { unavailable = true; continue; }
++      loadImage(link);
++    } catch { unavailable = true; }
++  }
+   let diagramCount = 0;
+   for (const ref of events) {
+     if (ref.start < cursor) continue;
+@@ -91,11 +138,16 @@
+       if (!link.file || kind(link.file) !== "image") continue;
+       files.add(link.file);
+       if (target.on) { unavailable = true; continue; }
+-      if (!staged.has(link.file)) staged.set(link.file, await loadMedia({ ...target, file: link.file }));
++      let media = staged.get(link.file);
++      if (!media) {
++        media = await loadImage(link);
++        if (media?.error) throw media.error;
++        staged.set(link.file, media);
++      }
+       pushText(ref.imageStart);
+       // Herdr 0.1.11's TextView omits image nodes, including data URIs.
+       // Keep Markdown text native and insert native image() blocks in the same flow.
+-      blocks.push({ media: staged.get(link.file), href: ref.link || ref.href, alt: ref.alt });
++      blocks.push({ media, href: ref.link || ref.href, alt: ref.alt });
+       cursor = ref.imageEnd;
+     } catch { unavailable = true; }
+   }
 --- a/media.js
 +++ b/media.js
 @@ -13,9 +13,9 @@
@@ -666,13 +847,30 @@
  
 --- a/structured-view.js
 +++ b/structured-view.js
-@@ -7,12 +7,12 @@
+@@ -1,18 +1,28 @@
+ import { div, uniform_list } from "gpui-kit";
+ import { v_flex, h_flex, Scrollbar } from "gpui-base";
+ import { jsonRows, LIMITS } from "./structured.js";
++
++// 展开状态只在点击时变化；按 (解析结果, 展开版本) 缓存行表，滚动和悬停
++// 不再每帧重走最多 1 万个节点。
++function rowsFor(panel, value) {
++  const version = panel.expandedVersion || 0, cache = panel.jsonCache;
++  if (cache && cache.value === value && cache.version === version) return cache.rows;
++  const rows = jsonRows(value, panel.expanded);
++  panel.jsonCache = { value, version, rows };
++  return rows;
++}
+ 
+ export function structuredView(panel, type, colors) {
+   const data = panel.dataPreview;
    if (!data) return div().flex_1();
    if (data.error) return v_flex().flex_1().p(16).gap(8).text_size(12)
      .child(div().text_color(colors.ansi1).child(data.error))
 -    .child(div().text_color(colors.muted).child("Open Source to inspect or edit the original text."));
+-  const json = type === "json", visible = json ? jsonRows(data.value, panel.expanded) : data;
 +    .child(div().text_color(colors.muted).child("打开源码以查看或编辑原文。"));
-   const json = type === "json", visible = json ? jsonRows(data.value, panel.expanded) : data;
++  const json = type === "json", visible = json ? rowsFor(panel, data.value) : data;
    const id = `preview-data-${panel.selected.file}-${type}`, rows = visible.rows;
    const column = v_flex().flex_1().min_h(0).min_w(0);
 -  if (visible.truncated) column.child(div().px(16).py(8).text_size(12).text_color(colors.muted).child("Preview limit reached. Source retains the complete text."));

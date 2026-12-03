@@ -20,8 +20,17 @@
    const n = G.countLines(text);
    return [`@@ -0,0 +1,${n} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 3000).map((l) => `+${l}`)];
  }
-@@ -47,14 +47,14 @@
-     for (const path of untracked.slice(0, 50)) lines.push(`diff --git a/${path} b/${path}`, ...(await untrackedLines(root, on, path)));
+@@ -44,17 +44,22 @@
+     lines.push(...r.stdout.replace(/\n$/, "").split("\n").filter((l, i, a) => l || i < a.length - 1));
+   }
+   if (item.area === "all") {
+-    for (const path of untracked.slice(0, 50)) lines.push(`diff --git a/${path} b/${path}`, ...(await untrackedLines(root, on, path)));
++    // 未跟踪文件逐个读会串起最多 50 次宿主读取；分批并发，输出顺序不变。
++    const shown = untracked.slice(0, 50);
++    for (let i = 0; i < shown.length; i += 8) {
++      const blocks = await Promise.all(shown.slice(i, i + 8).map(path => untrackedLines(root, on, path)));
++      blocks.forEach((block, k) => { const path = shown[i + k]; lines.push(`diff --git a/${path} b/${path}`, ...block); });
++    }
    }
    if (item.area === "file" && !lines.some((l) => l.startsWith("@@") || l.startsWith("Binary") || /^[-+ ]?Subproject/.test(l)))
 -    lines = [item.submodule ? `Submodule: ${item.submodule}` : item.binary ? "Binary file changed" : "No text diff available"];
@@ -39,7 +48,7 @@
    : item.area === "commit" ? item.short : item.path.split("/").pop();
  export const getLayout = () => (shared("git-changes.layout") === "split" ? "split" : "unified");
  export const setLayout = (layout) => setShared("git-changes.layout", layout);
-@@ -85,7 +85,10 @@
+@@ -85,7 +90,10 @@
      this.rows = []; this.pairs = null; this.width = 300; this.offset = 0;
      this.sync(cx);
      // Picks arrive through shared state, which re-renders this copy; files change under it.
@@ -51,7 +60,40 @@
    }
  
    entry() { return (shared("git-changes.view") ?? {})[this.space]; }
-@@ -156,14 +159,14 @@
+@@ -111,7 +119,7 @@
+     if (!e) { this.item = null; this.rows = []; this.pairs = null; return; }
+     if (!e.tab) cx.spawn(async () => this.claim());
+     this.item = e.item; this.root = e.source.root; this.on = e.source.on ?? null;
+-    this.rows = []; this.pairs = null; this.offset = 0; this.error = null;
++    this.rows = []; this.pairs = null; this.offset = 0; this.error = null; this.watchTimer = null;
+     if (this.root !== this.watched && !this.on) this.watch(this.root, cx);
+     this.reload(cx);
+   }
+@@ -119,8 +127,21 @@
+   watch(root, cx) {
+     this.watched = root;
+     cx.spawn(async (cx) => {
+-      try { while (this.watched === root) { await watchFolder(root); if (this.watched === root && this.item?.area !== "commit") this.reload(cx); } }
+-      catch { if (this.watched === root) this.watched = null; }
++      try {
++        while (this.watched === root) {
++          const paths = await watchFolder(root);
++          if (this.watched !== root || !paths.length) continue;
++          if (this.item?.area === "commit") continue;
++          // 一次保存会连报几个事件；合并成一次 git diff。
++          if (this.watchTimer) continue;
++          const token = this.watchTimer = {};
++          cx.timer.after(300, (cx) => {
++            if (this.watchTimer !== token) return;
++            this.watchTimer = null;
++            if (this.watched === root) this.reload(cx);
++          });
++        }
++      } catch { if (this.watched === root) this.watched = null; this.watchTimer = null; }
+     });
+   }
+ 
+@@ -156,14 +177,14 @@
        .on_click((_e, cx) => { setLayout(id); cx.notify(); })
        .child(svg(icon(name)).size(13));
      return h_flex().p(2).gap(2).flex_none().rounded(7).border_1().border_color(t.border)
@@ -70,7 +112,7 @@
      return v_flex().flex_none().border_b(1).border_color(t.border)
        .child(h_flex().h(38).px(12).gap(8).items_center()
          .child(svg(icon(this.item.area === "commit" ? "commit" : this.item.area === "stash" ? "stash" : "file")).size(14).flex_none().text_color(t.muted))
-@@ -171,13 +174,13 @@
+@@ -171,13 +192,13 @@
          .when(add > 0, (e) => e.child(div().text_size(11.5).text_color(t.ansi2).child(`+${add}`)))
          .when(del > 0, (e) => e.child(div().text_size(11.5).text_color(t.ansi1).child(`−${del}`)))
          .child(this.toggle(t, layout))
@@ -86,7 +128,7 @@
    }
  
    unifiedRow({ kind, old, number, text }, t) {
-@@ -211,7 +214,7 @@
+@@ -211,7 +232,7 @@
      this.sync(cx);
      const t = theme(), layout = getLayout();
      const root = v_flex().id("git-changes-diff").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(12.5);
@@ -95,7 +137,7 @@
      if (layout === "split" && !this.pairs) this.pairs = G.splitRows(this.rows);
      const rows = layout === "split" ? this.pairs : this.rows;
      const heights = rows.map((r) => (r.kind === "f" ? HEAD : ROW));
-@@ -232,7 +235,7 @@
+@@ -232,7 +253,7 @@
        .child(Scrollbar.vertical(`${this.listId}-${layout}`).viewport_from_layout().absolute().inset_0());
      return root.child(this.header(t, layout))
        .when(layout === "split", (e) => e.child(h_flex().h(22).flex_none().items_center().border_b(1).border_color(t.border).text_size(11).text_color(t.muted)
@@ -225,7 +267,31 @@
  // --- list and diff shapes -----------------------------------------------------
 --- a/history.js
 +++ b/history.js
-@@ -141,7 +141,7 @@
+@@ -45,10 +45,23 @@
+     this.commits = G.withUncommitted(this.base, changes, head);
+     const { rows, width } = layoutLanes(this.commits);
+     this.rows = rows; this.lanes = width; this.signature = signature;
++    this.head = head; this.upstream = upstream;
+     this.index = new Map(this.commits.map((c, i) => [c.hash, i]));
+     const shown = (name) => this.remotes || name === upstream;
+     this.labels = new Map(this.commits.map((c) => [c.hash, G.labelsOf(c, shown)]));
+     return true;
++  }
++
++  // Working-tree edits change only the uncommitted row; refresh it from the
++  // commits already read instead of running git log again.
++  updateChanges(changes, head) {
++    if (!this.base.length) return;
++    this.commits = G.withUncommitted(this.base, changes, head);
++    const { rows, width } = layoutLanes(this.commits);
++    this.rows = rows; this.lanes = width;
++    this.index = new Map(this.commits.map((c, i) => [c.hash, i]));
++    const shown = (name) => this.remotes || name === this.upstream;
++    this.labels = new Map(this.commits.map((c) => [c.hash, G.labelsOf(c, shown)]));
+   }
+ 
+   setAll(all) { this.all = all; this.limit = PAGE; this.signature = null; localStorage.setItem("history-all", all ? "1" : "0"); }
+@@ -141,7 +154,7 @@
            return Array.from({ length: range.end - range.start }, (_x, k) => range.start + k).map((i) => i < this.commits.length
              ? this.row(i, t, colors, mono, geo, textWidth, selected)
              : div().id("history-more").h(this.rowH()).flex_none().px(12).flex().items_center().text_color(t.accent).hover((s) => s.bg(t.hover))
@@ -256,6 +322,15 @@
    }
 --- a/panel.js
 +++ b/panel.js
+@@ -50,7 +50,7 @@
+     this.tab = props()?.tab ?? localStorage.getItem("tab") ?? "changes";
+     this.collapsed = JSON.parse(localStorage.getItem("collapsed") ?? "{}");
+     this.signoff = localStorage.getItem("signoff") === "1";
+-    this.message = ""; this.menuActions = {}; this.menuSerial = 0;
++    this.message = ""; this.menuActions = {}; this.menuSerial = 0; this.hoverPending = false;
+     this.pickSeen = shared("git-changes.pick")?.at; this.seenChange = shared("git-graph.changed");
+     this.handle = cx.focus_handle();
+     this.editor = TextareaState.new({ placeholder: "" });
 @@ -64,7 +64,10 @@
      this.editor.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
      this.editor.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
@@ -268,7 +343,56 @@
    }
  
    // --- reading ----------------------------------------------------------------
-@@ -102,7 +105,7 @@
+@@ -75,25 +78,42 @@
+     cx.spawn(async (cx) => {
+       try {
+         while (this.watched === root) {
+-          await watchFolder(root);
+-          if (this.watched === root) this.refresh(cx);
++          const paths = await watchFolder(root);
++          if (this.watched !== root) return;
++          if (!paths.length) continue;
++          // 一次保存会连报几个事件；合并成一次 refresh，避免每个事件都跑一遍
++          // status、numstat 和 log。
++          this.pendingPaths = [...(this.pendingPaths || []), ...paths];
++          if (this.watchTimer) continue;
++          const token = this.watchTimer = {};
++          cx.timer.after(300, (cx) => {
++            if (this.watchTimer !== token) return;
++            this.watchTimer = null;
++            const pending = this.pendingPaths || [];
++            this.pendingPaths = null;
++            if (this.watched === root) this.refresh(cx, { paths: pending });
++          });
+         }
+-      } catch { this.watched = null; }
++      } catch { this.watched = null; this.watchTimer = null; this.pendingPaths = null; }
+     });
+   }
+ 
+   reset() {
+-    this.menuActions = {}; this.armed = null;
++    this.menuActions = {}; this.armed = null; this.watchTimer = null; this.pendingPaths = null;
++    this.hovered = null; this.hoverPending = false;
+     this.root = null; this.branch = null; this.entries = []; this.stashes = []; this.last = null; this.history.clear();
+     this.limited = false;
+   }
+ 
+-  refresh(cx) {
++  refresh(cx, options = {}) {
+     const { cwd, on } = location(), context = key();
++    // 工作区文件事件不会改变提交图；只有 .git 下的变动、面板动作和定时轮询
++    // 才重读 log。read() 里的签名仍会二次比对。
++    const refsChanged = !options.paths || options.paths.some(path => /(^|[\\/])\.git([\\/]|$)/.test(path));
+     if (context !== this.context) {
+       this.context = context; this.contextVersion = (this.contextVersion ?? 0) + 1; this.reset();
+       this.message = ""; this.editor.set_value(""); this.amend = false;
+-      this.error = null; this.note = null; this.watched = null;
++      this.error = null; this.note = null; this.watched = null; this.watchTimer = null; this.pendingPaths = null;
+     }
+     if (this.loading || this.busy) { this.again = true; return; }
+     if (!cwd) return;
+@@ -102,7 +122,7 @@
        try {
          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
          if (key() !== context) return;
@@ -277,7 +401,22 @@
          const root = top.stdout.trim(), git = (args) => exec("git", [...G.READ, ...args], { cwd: root, on });
          const status = await git(G.STATUS);
          if (status.code !== 0) throw new Error(G.gitError(status));
-@@ -169,8 +172,8 @@
+@@ -113,7 +133,13 @@
+           hasHead ? git(G.historyArgs({ all: false, limit: 1 })) : null]);
+         if (key() !== context) return;
+         // The graph is read only while it shows; switching to it reads it.
+-        if (this.tab === "history") await this.history.read(git, { changes: s.entries.length, head: s.branch.oid, upstream: s.branch.upstream });
++        // Working-tree events only change the uncommitted row, which is
++        // recomputed from the commits already held.
++        if (this.tab === "history") {
++          if (refsChanged || !this.history.signature || this.history.head !== s.branch.oid)
++            await this.history.read(git, { changes: s.entries.length, head: s.branch.oid, upstream: s.branch.upstream });
++          else this.history.updateChanges(s.entries.length, s.branch.oid);
++        }
+         if (key() !== context) return;
+         const numstat = G.parseNumstat(...stats.filter((r) => r.code === 0).map((r) => r.stdout));
+         this.entries = s.entries.slice(0, G.LIMIT).map((e) => ({ ...e, area: "file", add: 0, del: 0, ...(numstat[e.path] ?? {}) }));
+@@ -169,8 +195,8 @@
          if (done) notify({ title: done, level: "success", timeout: 3000 });
        } catch (e) {
          const message = String(e?.message ?? e);
@@ -288,7 +427,7 @@
        } finally {
          this.busy = null;
          setShared("git-graph.changed", Date.now());
-@@ -197,32 +200,32 @@
+@@ -197,32 +223,32 @@
        if (p.error) return this.fail(cx, p.error);
        cmds = [...cmds, ...p.cmds];
      }
@@ -329,7 +468,7 @@
        after: () => { if (!this.message.trim()) { this.message = subject; this.editor.set_value(subject); } } });
    }
  
-@@ -246,7 +249,7 @@
+@@ -246,7 +272,7 @@
      const paths = list.map((e) => e.path);
      if (!paths.length) return;
      const all = list.every((e) => e.staged === "all");
@@ -338,7 +477,7 @@
    }
  
    setListMode(mode, cx) { this.listMode = mode; localStorage.setItem("list", mode); cx.notify(); }
-@@ -298,23 +301,23 @@
+@@ -298,23 +324,23 @@
    fileMenu(e, cx) {
      const staged = e.staged === "all";
      this.menu([
@@ -374,7 +513,7 @@
      ], cx);
    }
  
-@@ -323,57 +326,57 @@
+@@ -323,57 +349,57 @@
      const refs = c.refs ?? [], local = refs.filter((r) => r.kind === "branch" && r.name !== current);
      const remote = refs.filter((r) => r.kind === "remote" && !refs.some((b) => b.kind === "branch" && r.name.endsWith(`/${b.name}`)));
      this.menu([
@@ -465,7 +604,7 @@
      ], cx);
    }
  
-@@ -384,9 +387,9 @@
+@@ -384,9 +410,9 @@
        const r = await exec("git", [...G.READ, ...G.BRANCHES], { cwd: root, on });
        const names = r.code === 0 ? r.stdout.split("\n").filter(Boolean) : [];
        this.menu([
@@ -477,7 +616,7 @@
        ], cx, 280);
      });
    }
-@@ -402,7 +405,7 @@
+@@ -402,7 +428,7 @@
        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
        .on_click((_e, cx) => { cx.stop_propagation(); if (!disabled) onClick(cx); })
        .child(svg(icon(name)).size(13).flex_none())
@@ -486,8 +625,22 @@
    }
  
    // Connected icon toggles: one cell per choice, the chosen one highlighted.
-@@ -462,14 +465,14 @@
-       .on_hover((h, cx) => { if (h) this.hovered = id; else if (this.hovered === id) this.hovered = null; cx.notify(); })
+@@ -451,34 +477,32 @@
+       .child(div().min_w(18).px(4).rounded(4).bg(t.raised).text_size(10.5).text_color(t.muted).text_center().child(String(list.length)));
+   }
+ 
+-  fileRow(e, t, depth = 0) {
++  fileRow(e, t, depth = 0, shownKey = itemKey(this.shown())) {
+     const parts = e.path.split("/"), name = parts.pop(), id = e.path, tree = this.listMode === "tree";
+     const hovered = this.hovered === id || this.armed === `discard-${id}`;
+     const color = e.conflict || e.status === "D" ? t.ansi1 : e.untracked || e.status === "A" ? t.ansi2 : t.blocked;
+-    const selected = this.isShown(e);
++    const selected = itemKey(e) === shownKey;
+     return h_flex().id(`row-${id}`).h(ROW).flex_none().pl(8 + depth * 14).pr(6).gap(8).items_center().rounded(6).cursor_pointer()
+       .border_1().border_color(selected ? t.accent : t.background + "00").when(selected, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
+       .tooltip(e.path)
+-      .on_hover((h, cx) => { if (h) this.hovered = id; else if (this.hovered === id) this.hovered = null; cx.notify(); })
++      .on_hover((h, cx) => this.setHover(h ? id : this.hovered === id ? null : this.hovered, cx))
        .on_click((_ev, cx) => this.pick(e, cx))
        .on_mouse_down("right", (_ev, cx) => { cx.stop_propagation(); this.fileMenu(e, cx); })
 -      .child(this.checkbox(`stage-${id}`, e.staged, t, (cx) => this.act(cx, e.staged === "all" ? "Unstage" : "Stage", G.toggleArgs(e, this.hasHead))))
@@ -504,7 +657,47 @@
        .when(!hovered && !e.untracked, (el) => el
          .child(div().text_size(11).text_color(t.ansi2).child(`+${e.add}`))
          .child(div().text_size(11).text_color(t.ansi1).child(`−${e.del}`)));
-@@ -507,9 +510,9 @@
+   }
+ 
+-  folderRow(row, area, list, t) {
++  folderRow(row, area, inside, state, t) {
+     const key = `${area}:${row.path}`, open = !this.folded.has(key);
+-    const inside = list.filter((e) => e.path.startsWith(`${row.path}/`));
+-    const state = inside.every((e) => e.staged === "all") ? "all" : inside.some((e) => e.staged !== "none") ? "some" : "none";
+     return h_flex().id(`folder-${key}`).h(ROW).flex_none().pl(8 + row.depth * 14).pr(6).gap(6).items_center().rounded(6).cursor_pointer()
+       .hover((s) => s.bg(t.hover)).tooltip(row.path)
+       .on_click((_e, cx) => this.fold(key, cx))
+@@ -489,27 +513,29 @@
+       .when(!open, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(String(row.files))));
+   }
+ 
+-  // A group's files, as a folder tree or a flat list.
+-  groupRows(area, list, t) {
+-    if (this.listMode === "flat") return list.map((e) => this.fileRow(e, t));
+-    const closed = new Set([...this.folded].filter((k) => k.startsWith(`${area}:`)).map((k) => k.slice(area.length + 1)));
+-    return G.fileTree(list, closed).map((r) => (r.kind === "folder" ? this.folderRow(r, area, list, t) : this.fileRow(r.entry, t, r.depth)));
+-  }
+-
+-  stashRow(s, t) {
+-    const id = `stash-${s.ref}`, hovered = this.hovered === id || this.armed === `drop-${s.ref}`, selected = this.isShown(s);
++  // 悬停只改这一处状态；同一帧里进出多行时合并成一次重绘。
++  setHover(id, cx) {
++    if (this.hovered === id) return;
++    this.hovered = id;
++    if (this.hoverPending) return;
++    this.hoverPending = true;
++    cx.timer.after(0, (cx) => { this.hoverPending = false; cx.notify(); });
++  }
++
++  stashRow(s, t, shownKey = itemKey(this.shown())) {
++    const id = `stash-${s.ref}`, hovered = this.hovered === id || this.armed === `drop-${s.ref}`, selected = itemKey(s) === shownKey;
+     return h_flex().id(`row-${id}`).h(ROW).flex_none().pl(8).pr(6).gap(8).items_center().rounded(6).cursor_pointer()
+       .border_1().border_color(selected ? t.accent : t.background + "00").when(selected, (el) => el.bg(t.selected)).hover((st) => st.bg(t.hover))
+-      .on_hover((h, cx) => { if (h) this.hovered = id; else if (this.hovered === id) this.hovered = null; cx.notify(); })
++      .on_hover((h, cx) => this.setHover(h ? id : this.hovered === id ? null : this.hovered, cx))
+       .on_click((_ev, cx) => this.pick(s, cx))
+       .on_mouse_down("right", (_ev, cx) => { cx.stop_propagation(); this.stashMenu(s, cx); })
+       .child(svg(icon("stash")).size(13).flex_none().text_color(t.dim))
        .child(div().flex_1().min_w(0).truncate().child(s.subject || s.ref))
        .when(!hovered, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(s.when)))
        .when(hovered, (el) => el
@@ -517,16 +710,41 @@
    }
  
    // A row of the graph picked: the uncommitted row shows every change.
-@@ -528,7 +531,7 @@
+@@ -527,18 +553,39 @@
+ 
    changesList(t) {
      const out = [], conflicts = [], tracked = [], untracked = [];
++    // 每行都调一次 shared() 会把 1000 行的面板变成 1000 次宿主调用；每帧算一次。
++    const shownKey = itemKey(this.shown());
      for (const e of this.entries) (e.conflict ? conflicts : e.untracked ? untracked : tracked).push(e);
 -    for (const [area, title, list] of [["conflict", "Conflicts", conflicts], ["tracked", "Tracked", tracked], ["untracked", "Untracked", untracked], ["stash", "Stashes", this.stashes]]) {
 +    for (const [area, title, list] of [["conflict", "冲突", conflicts], ["tracked", "已跟踪", tracked], ["untracked", "未跟踪", untracked], ["stash", "贮藏", this.stashes]]) {
        if (!list.length) continue;
        out.push(this.sectionHeader(area, title, list, t));
        if (this.collapsed[area]) continue;
-@@ -537,8 +540,8 @@
+-      const items = area === "stash" ? list.map((it) => this.stashRow(it, t)) : this.groupRows(area, list, t);
+-      out.push(...items);
++      if (area === "stash") { out.push(...list.map((it) => this.stashRow(it, t, shownKey))); continue; }
++      if (this.listMode === "flat") { out.push(...list.map((e) => this.fileRow(e, t, 0, shownKey))); continue; }
++      // 每个文件夹的“内部条目”一次算好（按路径前缀分桶），避免每个文件夹行
++      // 再扫一遍整张列表。
++      const inside = new Map();
++      for (const e of list) {
++        const parts = e.path.split("/"); parts.pop();
++        let path = "";
++        for (const part of parts) {
++          path = path ? `${path}/${part}` : part;
++          const bucket = inside.get(path);
++          if (bucket) bucket.push(e); else inside.set(path, [e]);
++        }
++      }
++      const closed = new Set([...this.folded].filter((k) => k.startsWith(`${area}:`)).map((k) => k.slice(area.length + 1)));
++      for (const r of G.fileTree(list, closed)) {
++        if (r.kind !== "folder") { out.push(this.fileRow(r.entry, t, r.depth, shownKey)); continue; }
++        const entries = inside.get(r.path) || [];
++        const state = entries.every((e) => e.staged === "all") ? "all" : entries.some((e) => e.staged !== "none") ? "some" : "none";
++        out.push(this.folderRow(r, area, entries, state, t));
++      }
      }
      if (!this.entries.length) {
        out.unshift(v_flex().py(18).gap(4).items_center().text_color(t.dim)
@@ -537,7 +755,7 @@
      }
      return { out };
    }
-@@ -548,8 +551,8 @@
+@@ -548,8 +595,8 @@
        .text_color(this.tab === id ? t.foreground : t.muted).when(this.tab === id, (e) => e.border_b(2).border_color(t.accent)).hover((s) => s.text_color(t.foreground))
        .on_click((_e, cx) => this.setTab(id, cx)).child(label);
      return h_flex().h(34).flex_none().border_b(1).border_color(t.border)
@@ -548,7 +766,7 @@
    }
  
    toolbar(t) {
-@@ -562,37 +565,37 @@
+@@ -562,37 +609,37 @@
          .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { if (!on) { h.setAll(all); this.refresh(cx); cx.notify(); } }).child(text);
        return h_flex().h(32).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
          .child(h_flex().p(2).gap(2).rounded(7).border_1().border_color(t.border)
@@ -599,7 +817,7 @@
          onClick: (cx) => this.remote(cx, action.type), onMenu: (cx) => this.remoteMenu(cx),
        })));
    }
-@@ -602,7 +605,7 @@
+@@ -602,7 +649,7 @@
      return div().id("commit-editor").relative().mx(10).min_h(70).px(10).py(8).rounded(8).border_1().border_color(this.typing ? t.accent : t.border).bg(t.background).cursor_text()
        .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.editor.focus(); })
        .when(!this.message, (e) => e.child(div().absolute().top(8).left(10).right(10).truncate().text_size(12).text_color(t.dim)
@@ -608,7 +826,7 @@
        .child(Textarea.new(this.editor).w_full().text_size(12).text_color(t.foreground).font_family("JetBrains Mono"));
    }
  
-@@ -610,13 +613,13 @@
+@@ -610,13 +657,13 @@
      const busy = Boolean(this.busy) || this.loading, mode = this.mode();
      const hasMessage = Boolean(this.message.trim() || this.suggestion());
      const canCommit = !busy && (this.amend ? Boolean(this.last) : hasMessage && (mode === "staged" || mode === "tracked"));
@@ -626,7 +844,7 @@
          .child(div().flex_1())
          .child(this.split("commit", label, t, { primary: true, enabled: canCommit, tip, onClick: (cx) => this.commit(cx, false), onMenu: (cx) => this.commitOptions(cx) })));
    }
-@@ -625,7 +628,7 @@
+@@ -625,7 +672,7 @@
    copyHash(c, cx) {
      cx.write_to_clipboard(c.hash);
      this.copied = c.hash;
@@ -635,7 +853,7 @@
      cx.timer.after(1500, (cx) => { if (this.copied === c.hash) { this.copied = null; cx.notify(); } });
      cx.notify();
    }
-@@ -634,7 +637,7 @@
+@@ -634,7 +681,7 @@
      const done = this.copied === c.hash;
      return h_flex().id(`hash-${c.hash}`).flex_none().h(20).px(5).gap(4).items_center().rounded(5).cursor_pointer()
        .font_family(settings().font_family ?? "JetBrains Mono").text_size(11).text_color(done ? t.ansi2 : t.dim)
@@ -644,7 +862,7 @@
        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
        .on_click((_e, cx) => { cx.stop_propagation(); this.copyHash(c, cx); })
        .child(c.short)
-@@ -648,8 +651,8 @@
+@@ -648,8 +695,8 @@
        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.commitMenu(c, cx); })
        .child(this.hashChip(c, t))
        .child(div().flex_1().min_w(0).truncate().text_color(this.isShown(c) ? t.accent : t.muted).child(c.subject))
@@ -655,7 +873,7 @@
    }
  
    render(cx) {
-@@ -662,7 +665,7 @@
+@@ -662,7 +709,7 @@
      const list = !history && this.root ? this.changesList(t).out : [];
      const graph = history && (this.history.commits.length
        ? this.historyView(t)
@@ -664,7 +882,7 @@
      return v_flex().id("git-changes").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
        .on_size_change((size, cx) => {
          const width = Math.round(size.width / (settings().zoom ?? 1));
-@@ -679,9 +682,9 @@
+@@ -679,9 +726,9 @@
        .when(history, (e) => e.child(v_flex().flex_1().min_h(0).child(graph)))
        .when(!history, (e) => e.child(v_flex().id("git-changes-list").flex_1().min_h(0).overflow_y_scrollbar().p(6)
          .children(list)

@@ -58,13 +58,32 @@ export function imageReferences(text) {
   });
 }
 
-export async function stageMarkdown(text, target, look) {
+// At most `max` tasks in flight; the rest wait in call order.
+function limiter(max) {
+  let active = 0;
+  const waiting = [];
+  return async run => {
+    if (active >= max) await new Promise(resolve => waiting.push(resolve));
+    active++;
+    try { return await run(); }
+    finally { active--; if (waiting.length) waiting.shift()(); }
+  };
+}
+
+// One limiter for the whole mod: a theme change can start a second stage while
+// the first is still reading, and four processes at a time is the budget.
+const imageLimiter = limiter(4);
+
+// `cache` maps `${on}\0${file}` to a pending or resolved loadMedia(), so a
+// theme change reuses images already read in this session.
+export async function stageMarkdown(text, target, look, cache = null) {
   const blocks = [], files = new Set(), staged = new Map();
   const { headings, diagrams } = markdownStructure(text);
+  const images = imageReferences(text);
   const events = [
     ...headings.map(heading => ({ start: heading.start, end: heading.start, heading })),
     ...diagrams.map(value => ({ ...value, diagram: true })),
-    ...imageReferences(text).map(value => ({ ...value, start: value.imageStart, end: value.imageEnd, image: true })),
+    ...images.map(value => ({ ...value, start: value.imageStart, end: value.imageEnd, image: true })),
   ].sort((a, b) => a.start - b.start || (a.heading ? -1 : 1));
   let unavailable = false, cursor = 0;
   let pendingHeading = null;
@@ -72,6 +91,34 @@ export async function stageMarkdown(text, target, look) {
     if (end > cursor) { blocks.push({ text: text.slice(cursor, end), ...(pendingHeading ? { heading: pendingHeading } : {}) }); pendingHeading = null; }
     cursor = end;
   };
+  // Start image reads in document order, at most four at a time; the main
+  // loop awaits them in place, so one failure never blocks the other blocks.
+  const jobs = new Map(), keyOf = file => `${target.on ?? ""}\0${file}`;
+  const loadImage = link => {
+    const key = keyOf(link.file);
+    if (!jobs.has(key)) {
+      let job = cache?.get(key);
+      if (!job) {
+        job = imageLimiter(() => loadMedia({ ...target, file: link.file })).catch(error => ({ error }));
+        if (cache) {
+          cache.set(key, job);
+          if (cache.size > 200) cache.delete(cache.keys().next().value);
+          job.then(value => { if (value?.error && cache.get(key) === job) cache.delete(key); });
+        }
+      }
+      jobs.set(key, job);
+    }
+    return jobs.get(key);
+  };
+  for (const ref of images) {
+    try {
+      const link = resolveLink(target.file, ref.href);
+      if (!link.file || kind(link.file) !== "image") continue;
+      files.add(link.file);
+      if (target.on) { unavailable = true; continue; }
+      loadImage(link);
+    } catch { unavailable = true; }
+  }
   let diagramCount = 0;
   for (const ref of events) {
     if (ref.start < cursor) continue;
@@ -91,11 +138,16 @@ export async function stageMarkdown(text, target, look) {
       if (!link.file || kind(link.file) !== "image") continue;
       files.add(link.file);
       if (target.on) { unavailable = true; continue; }
-      if (!staged.has(link.file)) staged.set(link.file, await loadMedia({ ...target, file: link.file }));
+      let media = staged.get(link.file);
+      if (!media) {
+        media = await loadImage(link);
+        if (media?.error) throw media.error;
+        staged.set(link.file, media);
+      }
       pushText(ref.imageStart);
       // Herdr 0.1.11's TextView omits image nodes, including data URIs.
       // Keep Markdown text native and insert native image() blocks in the same flow.
-      blocks.push({ media: staged.get(link.file), href: ref.link || ref.href, alt: ref.alt });
+      blocks.push({ media, href: ref.link || ref.href, alt: ref.alt });
       cursor = ref.imageEnd;
     } catch { unavailable = true; }
   }

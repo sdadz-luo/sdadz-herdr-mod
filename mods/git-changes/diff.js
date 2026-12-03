@@ -44,7 +44,12 @@ export async function loadDiff(item, { root, on, hasHead, untracked = [] }) {
     lines.push(...r.stdout.replace(/\n$/, "").split("\n").filter((l, i, a) => l || i < a.length - 1));
   }
   if (item.area === "all") {
-    for (const path of untracked.slice(0, 50)) lines.push(`diff --git a/${path} b/${path}`, ...(await untrackedLines(root, on, path)));
+    // 未跟踪文件逐个读会串起最多 50 次宿主读取；分批并发，输出顺序不变。
+    const shown = untracked.slice(0, 50);
+    for (let i = 0; i < shown.length; i += 8) {
+      const blocks = await Promise.all(shown.slice(i, i + 8).map(path => untrackedLines(root, on, path)));
+      blocks.forEach((block, k) => { const path = shown[i + k]; lines.push(`diff --git a/${path} b/${path}`, ...block); });
+    }
   }
   if (item.area === "file" && !lines.some((l) => l.startsWith("@@") || l.startsWith("Binary") || /^[-+ ]?Subproject/.test(l)))
     lines = [item.submodule ? `子模块：${item.submodule}` : item.binary ? "二进制文件已更改" : "无文本差异"];
@@ -114,7 +119,7 @@ export class DiffView {
     if (!e) { this.item = null; this.rows = []; this.pairs = null; return; }
     if (!e.tab) cx.spawn(async () => this.claim());
     this.item = e.item; this.root = e.source.root; this.on = e.source.on ?? null;
-    this.rows = []; this.pairs = null; this.offset = 0; this.error = null;
+    this.rows = []; this.pairs = null; this.offset = 0; this.error = null; this.watchTimer = null;
     if (this.root !== this.watched && !this.on) this.watch(this.root, cx);
     this.reload(cx);
   }
@@ -122,8 +127,21 @@ export class DiffView {
   watch(root, cx) {
     this.watched = root;
     cx.spawn(async (cx) => {
-      try { while (this.watched === root) { await watchFolder(root); if (this.watched === root && this.item?.area !== "commit") this.reload(cx); } }
-      catch { if (this.watched === root) this.watched = null; }
+      try {
+        while (this.watched === root) {
+          const paths = await watchFolder(root);
+          if (this.watched !== root || !paths.length) continue;
+          if (this.item?.area === "commit") continue;
+          // 一次保存会连报几个事件；合并成一次 git diff。
+          if (this.watchTimer) continue;
+          const token = this.watchTimer = {};
+          cx.timer.after(300, (cx) => {
+            if (this.watchTimer !== token) return;
+            this.watchTimer = null;
+            if (this.watched === root) this.reload(cx);
+          });
+        }
+      } catch { if (this.watched === root) this.watched = null; this.watchTimer = null; }
     });
   }
 

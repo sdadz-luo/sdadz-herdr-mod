@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, shared, setShared, run, openOverlay, closeOverlay, pickFolder, window as appWindow } from "herdr";
 import { FilesPanel } from "./workspace.js";
-import { prune, basename, relativePath } from "./roots.js";
+import { basename, relativePath } from "./roots.js";
 import { workspaceSnapshot, changeRoots } from "./config.js";
 import { appearance } from "./appearance.js";
 import { CLIPBOARD, menuItems, menuLayout, ensureTarget, insertReference, insertWorkspaceContext, paste, createEntry, renameEntry, trashEntry, reveal, openWithSystem, changed } from "./actions.js";
@@ -184,7 +184,6 @@ export default class FilesPlus extends FilesPanel {
     if (this.role === "drag") return renderDrag(this, cx);
     if (this.role === "menu") return this.renderMenu(cx);
     if (this.role === "dialog") return this.renderDialog(cx);
-    prune();
     return this.renderPanel(cx);
   }
   close() { this.closed = true; this.input?.release(); super.close(); }
