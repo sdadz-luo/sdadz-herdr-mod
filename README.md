@@ -20,7 +20,7 @@
 
 ## 环境要求
 
-- Herdr 0.1.18（本仓库当前验证的版本）。用 `herdr-app --version` 查看。
+- Herdr 0.1.20（本仓库当前验证的版本）。用 `herdr-app --version` 查看。
 - app home：`~/.config/herdr-app`，可用 `HERDR_APP_HOME` 覆盖。
 - 可选 `node`：files-plus 用它批量预读目录；没有时自动回退 PowerShell。
 - 可选 Python 3：preview-plus 用它读 GBK/GB18030 和图片；只用标准库。
@@ -113,14 +113,15 @@ Herdr 会热重载 mod；个别情况下需要重启应用。
 - 整体汉化：只改用户可见字符串，不改键名、参数和存储键。
 - Windows 中文环境：中文路径归一化；`explorer.exe` 的退出码不可靠，
   「打开」不再误报失败；PowerShell 参数不再从命令行传入，含空格或引号的
-  路径不会被截断。
+  路径不会被截断；PowerShell 输出强制 UTF-8，中文目录名不再显示为 `�`。
 - files-plus：`node` 批量读取目录并预取；搜索与兜底刷新也批量走 `node`；
   新建、重命名与存在检查优先 `node`；修复打开文件时的查重与点击丢失；
   Material Icon Theme 图标；所有文件交给 preview-plus；从系统拖入即复制；
   树内拖拽移动（同名自动改名）；变更后定向刷新，删除的条目立即消失；
   watch 缺失时兜底刷新；随上游加入文件名搜索、浏览模式（不改变工作区根）、
   把多根工作区路径粘贴进 agent 输入框。
-- preview-plus：GBK/GB18030 双向编辑；Markdown 默认源码并延迟渲染；
+- preview-plus：GBK/GB18030 双向编辑；目录树 PowerShell 输出强制 UTF-8
+  （中文文件名不再乱码）；Markdown 默认源码并延迟渲染；
   watch 事件去抖；图片会话缓存与并发读取；草稿写入去抖；保留上游的
   Mermaid 图表、Markdown 大纲、JSON/CSV 结构化预览、源码导航（转到行/查找）
   和远程图片/PDF 本地副本预览。
@@ -148,7 +149,7 @@ Herdr 会热重载 mod；个别情况下需要重启应用。
 
 ## 兼容性与已知限制
 
-- 主要在 Windows 11 + Herdr 0.1.18 上验证；macOS/Linux 只保证代码层面
+- 主要在 Windows 11 + Herdr 0.1.20 上验证；macOS/Linux 只保证代码层面
   可运行，未做完整回归。
 - files-plus 的多根工作区（一个面板挂多个根目录）沿用上游的平台限制，
   Windows 上不启用：添加根目录按钮隐藏，面板始终显示单根。

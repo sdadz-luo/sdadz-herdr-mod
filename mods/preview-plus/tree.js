@@ -8,7 +8,9 @@ const PER_FOLDER = 500, TOTAL = 5000;
 
 async function directory(path, on) {
   if (!on && window()?.platform === "windows") {
-    const command = "& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } }) | ConvertTo-Json -Compress } '" + path.replaceAll("'", "''") + "'";
+    // powershell.exe 默认按控制台 ANSI 代码页（本机 GBK）写 stdout，
+    // Herdr 按 UTF-8 解码，中文文件名会变成替换字符；先切到 UTF-8。
+    const command = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } }) | ConvertTo-Json -Compress } '" + path.replaceAll("'", "''") + "'";
     const result = await exec("powershell", ["-NoProfile", "-Command", command]);
     if (result.code !== 0) throw new Error(result.stderr || "无法列出此文件夹");
     const entries = JSON.parse(result.stdout || "[]");

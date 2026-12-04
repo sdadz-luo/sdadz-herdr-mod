@@ -44,6 +44,9 @@ tab/分屏模式下读 `props.file`，右侧配对模式下读 `shared("preview-
     重走最多 1 万个节点。
 - **汉化**：工具栏、状态提示、错误信息。
 - **Windows 中文文件名修复**：`paths.js`、`media.js`。
+- **Windows 目录树中文乱码**：`tree.js` 的 PowerShell 枚举在命令开头把
+  `[Console]::OutputEncoding` 设为 UTF-8；此前 `powershell.exe` 按系统 ANSI
+  代码页输出，非 ASCII 目录名显示为 `�`。
 - **保留上游文件树作为兜底**：单独打开 preview-plus 且没有文件传入时，显示
   上游的目录浏览；由 files-plus 传入文件时不受影响。上游 2026-11 起重新
   引入并增强了 `tree.js`，本地不再删除它。

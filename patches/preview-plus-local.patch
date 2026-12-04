@@ -930,9 +930,14 @@
      return parseDelimited(text, delimiterOf(type, text));
 --- a/tree.js
 +++ b/tree.js
-@@ -10,13 +10,13 @@
+@@ -8,15 +8,17 @@
+ 
+ async function directory(path, on) {
    if (!on && window()?.platform === "windows") {
-     const command = "& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } }) | ConvertTo-Json -Compress } '" + path.replaceAll("'", "''") + "'";
+-    const command = "& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } }) | ConvertTo-Json -Compress } '" + path.replaceAll("'", "''") + "'";
++    // powershell.exe 默认按控制台 ANSI 代码页（本机 GBK）写 stdout，
++    // Herdr 按 UTF-8 解码，中文文件名会变成替换字符；先切到 UTF-8。
++    const command = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } }) | ConvertTo-Json -Compress } '" + path.replaceAll("'", "''") + "'";
      const result = await exec("powershell", ["-NoProfile", "-Command", command]);
 -    if (result.code !== 0) throw new Error(result.stderr || "Cannot list this folder");
 +    if (result.code !== 0) throw new Error(result.stderr || "无法列出此文件夹");
@@ -946,7 +951,7 @@
    const fields = result.stdout.split("\0"), entries = [];
    for (let i = 0; i + 1 < fields.length; i += 2) entries.push({ name: fields[i + 1], dir: fields[i] === "d" });
    return entries;
-@@ -87,7 +87,7 @@
+@@ -87,7 +89,7 @@
            if (this.loading) this.dirty = true; else this.refresh(cx);
          }
        } catch (error) {
@@ -955,7 +960,7 @@
        } finally {
          token.pending?.cancel();
          if (this.watching === token) this.watching = null;
-@@ -135,7 +135,7 @@
+@@ -135,7 +137,7 @@
  
    render(colors, openFile) {
      return v_flex().id("preview-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], colors, openFile))

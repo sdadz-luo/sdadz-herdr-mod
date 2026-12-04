@@ -148,6 +148,11 @@ git 自身的原始输出、分支名、路径、哈希保持原样。汉化后�
 - PowerShell 的 `-Command` 会把尾部参数重新当脚本解析：含空格、引号或
   花括号的路径会被截断。新增 PowerShell 调用必须用 `actions.js` 的
   `psQuote()` 把参数嵌入脚本，不要把参数跟在 `-Command` 后面。
+- `powershell.exe` 的 stdout 默认按控制台 ANSI 代码页（中文系统 GBK）
+  输出，Herdr 的 `exec` 按 UTF-8 解码。调用 PowerShell 输出文本（枚举
+  目录、读文件名）时，命令开头加
+  `[Console]::OutputEncoding=[Text.Encoding]::UTF8;`，否则非 ASCII 字符
+  会变成 `�`。
 - 异步任务要挂在生命周期足够长的视图的 `AsyncContext` 上（例如
   `FilesPanel.async`）。挂在行或单元格视图上的任务会随视图回收而中断，
   可能留下半截文件。
