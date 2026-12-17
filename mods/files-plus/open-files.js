@@ -84,7 +84,7 @@ export async function findOpenFile(file, on, preferredSpace) {
         if (pane?.tab === tabId && pane.mod === content?.mod && viewer(content?.mod)
           && (content.mod !== "files-plus" || target?.role === "preview")
           && typeof target?.file === "string" && (target.on || null) === (on || null) && pathKey(target.file, on) === pathKey(file, on)) {
-          matches.push({ space: spaceId, tab: tabId, pane: pane.pane });
+          matches.push({ space: spaceId, tab: tabId, pane: pane.pane, mod: content.mod });
         }
         for (const child of node.children || []) visit(child);
       };
@@ -100,4 +100,6 @@ export function focusOpenFile(target) {
   const zoomed = panes().find(pane => pane.tab === target.tab && pane.zoomed && pane.pane !== target.pane);
   if (zoomed) run("pane.zoom", { pane: zoomed.pane });
   run("pane.focus", { pane: target.pane });
+  // 复用已打开的标签只会聚焦，不会重读磁盘；让预览补一次 reload。
+  if (target.mod === "preview-plus") run("preview-plus.refresh");
 }

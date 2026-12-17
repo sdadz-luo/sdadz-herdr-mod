@@ -38,7 +38,19 @@
  
  function context() {
    const p = props() || {}, f = focused(), space = spaces().find(s => s.id === f?.space) || spaces().find(s => s.active);
-@@ -39,7 +56,7 @@
+@@ -30,6 +47,11 @@
+   return { mode: "files", spaceId: space?.id || null, cwd: pane?.cwd || f?.cwd || space?.folder || null, on, localSyncRoots };
+ }
+ const contextKey = () => JSON.stringify(context());
++// 检查模式没有窗口；窗口最小化/失焦时跳过定时读盘，回到前台时再补。
++const windowFocused = () => {
++  const w = window();
++  return !w || (w.active !== false && w.visible !== false);
++};
+ 
+ const ICONS = {
+   "preview-back": "back", "preview-open": "open",
+@@ -39,7 +61,7 @@
  };
  
  function button(id, label, colors, action, enabled = true, selected = false, icon = ICONS[id]) {
@@ -47,12 +59,16 @@
    return div().id(id).h(icon ? 26 : 28).when(Boolean(icon), el => el.w(26)).when(!icon, el => el.px(8))
      .flex_none().flex().items_center().justify_center().rounded(6).text_size(12)
      .role("button").accessibility_label(title).disabled(!enabled).cursor_default()
-@@ -57,16 +74,18 @@
+@@ -57,16 +79,22 @@
  export default class PreviewPlus extends View {
    init(_props, cx) {
      this.documents = new Map();
 +    this.mediaCache = new Map();
 +    this.markdownParsed = { text: null };
++    this.mediaStale = false;
++    this.reloadedAt = 0;
++    this.windowActive = window()?.active !== false;
++    this.previewFocused = false;
      this.wrap = localStorage.getItem("preview-plus.wrap") === "true";
      try {
        for (const draft of JSON.parse(localStorage.getItem("preview-plus.drafts") || "[]")) {
@@ -69,7 +85,7 @@
      this.viewport = { width: 400, height: 500 }; this.zoom = null; this.page = 1; this.total = 0;
      this.pan = { x: 0, y: 0 };
      this.zoomInput = InputState.new({ value: "" });
-@@ -74,9 +93,9 @@
+@@ -74,9 +102,9 @@
      this.zoomInput.on("change", (_event, cx) => { if (this.zoomEditing) { this.zoomDirty = true; cx.notify(); } });
      this.zoomInput.on("submit", (_event, cx) => this.applyZoomInput(cx));
      this.zoomInput.on("blur", (_event, cx) => { this.zoomEditing = false; this.applyZoomInput(cx); });
@@ -81,18 +97,43 @@
      this.findInput.on("change", (_event, cx) => {
        if (this.navigation === "find" && this.sourceReady()) { this.updateFind(true); cx.notify(); }
      });
-@@ -104,7 +123,9 @@
+@@ -104,7 +132,17 @@
      });
      // Only remote directory listings need a bounded refresh timer; live app data does not.
      cx.timer.every(10000, cx => { if (this.selected?.on) this.poll(cx); else if (this.tree?.location.on && !this.selected) this.tree.refresh(cx); });
 -    cx.timer.every(60000, cx => { if (this.selected && !this.selected.on) this.poll(cx); else this.tree?.refresh(cx); });
 +    cx.timer.every(60000, cx => { if (!this.selected) this.tree?.refresh(cx); });
-+    // 本地媒体由 watch 驱动；5 分钟只作 watch 失效后的兜底，避免每分钟起 Python。
++    // 本地文本兜底只做原生读取，30 秒一轮且窗口可见、激活时执行；
++    // 本地图片/PDF 每次兜底都要起 Python，仍保持 5 分钟。
++    cx.timer.every(30000, cx => {
++      if (!this.selected || this.selected.on || !windowFocused()) return;
++      const type = kind(this.selected.file);
++      if (type !== "image" && type !== "pdf") this.reload(cx);
++    });
 +    cx.timer.every(300000, cx => { if (this.selected && !this.selected.on) this.poll(cx); });
++    // watch 静默失效时，窗口回到前台或切到 preview-plus 标签后立即补读。
++    cx.timer.every(500, cx => this.catchUpOnFocus(cx));
    }
  
    sync(cx) {
-@@ -157,9 +178,9 @@
+@@ -113,12 +151,15 @@
+     if (next.mode === "paired" && this.owner?.mode === "paired" && next.spaceId === this.owner.spaceId
+       && JSON.stringify(next.localSyncRoots) === JSON.stringify(this.owner.localSyncRoots)
+       && next.target?.file === this.selected?.file && next.target?.on === this.selected?.on) {
+-      if (this.owner.selection !== next.selection) this.locationError = null;
++      const reselected = this.owner.selection !== next.selection;
++      if (reselected) this.locationError = null;
+       this.owner = { ...next, key };
+       if (this.request) {
+         this.request.owner = this.owner;
+         if (this.request.position?.selection !== next.selection) this.request.position = null;
+       }
++      // 同一文件在侧边栏再次点开：重新读盘，避免一直显示 watch 失效前的内容。
++      if (reselected && this.selected) this.reload(cx);
+       return;
+     }
+     this.owner = { ...next, key }; this.request = null; this.releaseEditor(); this.document = null;
+@@ -157,9 +198,9 @@
    }
  
    updateEditor() {
@@ -104,7 +145,7 @@
      code.on("change", (_event, cx) => this.editorChanged(code, cx));
      this.codeStyle = JSON.stringify(style);
      if (this.navigation === "find") this.updateFind(false);
-@@ -170,7 +191,18 @@
+@@ -170,7 +211,18 @@
      this.text = this.document.text = code.value(); this.confirmDiscard = false;
      if (this.navigation === "find") this.updateFind(false);
      if (this.dirty()) this.pin();
@@ -124,7 +165,7 @@
    }
  
    dirty(doc = this.document) { return Boolean(doc && doc.text !== doc.base); }
-@@ -188,7 +220,7 @@
+@@ -188,7 +240,7 @@
    togglePin(cx) {
      if (!this.selected || this.owner.mode !== "paired") return;
      if (!this.pinned()) this.pin();
@@ -133,7 +174,7 @@
      else {
        const incoming = shared("preview-plus.target") || {};
        setShared("preview-plus.target", { ...incoming, [this.owner.spaceId]: { ...incoming[this.owner.spaceId], ...this.selected } });
-@@ -204,19 +236,20 @@
+@@ -204,19 +256,20 @@
      const machine = terminal?.includes("/") ? terminal.split("/")[0] : null;
      if (!terminal || machine !== agent.on || !spaces().some(space => space.id === agent.space && space.machine === agent.on)
        || !terminals().some(terminal => terminal.address === agent.active.terminal && terminal.state === "live")) {
@@ -157,7 +198,7 @@
    }
  
    setSource(source, cx) {
-@@ -273,7 +306,7 @@
+@@ -273,7 +326,7 @@
      if (!position.opening && (focus?.space !== position.space || focus?.tab !== position.tab)) {
        this.takePosition(); return;
      }
@@ -166,7 +207,7 @@
      this.takePosition();
      cx.notify();
    }
-@@ -341,6 +374,7 @@
+@@ -341,6 +394,7 @@
  
    toggleJson(path, cx) {
      if (this.expanded.has(path)) this.expanded.delete(path); else this.expanded.add(path);
@@ -174,7 +215,7 @@
      cx.notify();
    }
  
-@@ -348,7 +382,7 @@
+@@ -348,7 +402,7 @@
      this.markdownBlocks = staged.blocks; this.headings = staged.headings; this.imageWarning = staged.unavailable;
      this.markdownLook = JSON.stringify(look);
      if (this.anchor && !this.headings.some(h => h.slug === this.anchor)) {
@@ -183,7 +224,7 @@
      }
      this.watchTargets(this.selected.on ? [] : [this.selected.file, ...staged.files], cx);
    }
-@@ -360,7 +394,7 @@
+@@ -360,7 +414,7 @@
      this.markdownBusy = true;
      cx.spawn(async cx => {
        try {
@@ -192,7 +233,7 @@
          if (!this.current(request) || this.markdownRequest !== token || this.text !== text) return;
          if (JSON.stringify(appearance()) !== JSON.stringify(look)) { this.refreshMarkdown(cx); return; }
          this.acceptMarkdown(staged, look, cx);
-@@ -384,9 +418,12 @@
+@@ -384,9 +438,12 @@
      doc.saving = true; doc.saveError = null; this.confirmDiscard = false; this.persistDrafts(); cx.notify();
      cx.spawn(async cx => {
        try {
@@ -207,7 +248,7 @@
        finally {
          doc.saving = false; this.persistDrafts();
          if (!this.closed) cx.notify();
-@@ -421,9 +458,9 @@
+@@ -421,9 +478,9 @@
      if (!next) return;
      this.tree?.close();
      if (remember && this.selected) this.remember();
@@ -219,7 +260,15 @@
      this.load(cx, notify);
    }
  
-@@ -450,8 +487,11 @@
+@@ -434,6 +491,7 @@
+       request.position = { ...this.request.position, scheduled: false };
+     this.request = request; this.releaseEditor(); this.document = null; this.confirmDiscard = false; this.text = null; this.markdownBlocks = null; this.media = null;
+     this.markdownRequest = null; this.markdownBusy = false; this.markdownLook = null; this.headings = []; this.dataPreview = null;
++    this.mediaStale = false; this.reloadedAt = Date.now();
+     this.zoomDirty = false; this.zoomEditing = false;
+     this.pan = { x: 0, y: 0 }; this.drag = null;
+     this.error = null; this.actionError = null; this.locationError = null; this.imageWarning = false; this.loading = true; this.reloadPending = false;
+@@ -450,8 +508,11 @@
            if (localCopy) this.watchTargets([localCopy], cx);
          } else {
            const draft = !selected.on && this.documents.get(selected.file);
@@ -233,7 +282,7 @@
            catch (error) { if (!draft || !this.dirty(draft)) throw error; value = null; }
            if (!active()) return;
            if (draft && (this.dirty(draft) || draft.saving)) {
-@@ -459,24 +499,26 @@
+@@ -459,24 +520,26 @@
              this.text = draft.text; this.truncated = false;
              this.pin();
            } else {
@@ -266,7 +315,28 @@
            if (!active()) return;
            this.updateEditor();
          }
-@@ -521,7 +563,7 @@
+@@ -515,31 +578,61 @@
+     });
+   }
+ 
++  // 窗口从后台回到前台、或切到一个 preview-plus 标签时补读一次；
++  // 时间戳避免与 files-plus 聚焦时发来的 refresh、watch 触发的 reload 重复。
++  catchUpOnFocus(cx) {
++    const active = window()?.active !== false;
++    const pane = focused()?.pane || null;
++    const preview = active && Boolean(pane) && panes().some(item => item.pane === pane && item.mod === "preview-plus");
++    const refocused = (active && this.windowActive === false) || (preview && !this.previewFocused);
++    this.windowActive = active; this.previewFocused = preview;
++    if (!refocused || !this.selected || this.selected.on) return;
++    if (Date.now() - this.reloadedAt < 1500) return;
++    const type = kind(this.selected.file);
++    if (type === "image" || type === "pdf") this.poll(cx); else this.reload(cx);
++  }
++
+   reload(cx) {
++    this.reloadedAt = Date.now();
+     if (this.selected) {
+       if (this.document) {
          const doc = this.document, request = this.request;
          cx.spawn(async cx => {
            try {
@@ -274,8 +344,27 @@
 +            const disk = (await readDocumentText(doc.file))?.text ?? null;
              if (!this.current(request) || this.document !== doc) return;
              if (!this.dirty(doc) && !doc.saving && disk !== doc.base) { this.load(cx); return; }
-             doc.external = disk !== doc.base;
-@@ -540,6 +582,18 @@
+-            doc.external = disk !== doc.base;
++            const external = disk !== doc.base, wasExternal = Boolean(doc.external);
++            doc.external = external;
++            // 文本与草稿状态都没变就无需重渲染；内嵌图片失效时才要重跑 Markdown stage。
++            if (external === wasExternal && !this.mediaStale) return;
+           } catch {
+             if (this.current(request)) {
+               if (!this.dirty(doc) && !doc.saving) { this.load(cx); return; }
+               doc.external = true;
+             }
+           }
+-          if (this.current(request)) {
+-            if (!this.source && kind(doc.file) === "markdown") this.refreshMarkdown(cx);
+-            cx.notify();
+-          }
++          if (!this.current(request)) return;
++          const mediaStale = this.mediaStale; this.mediaStale = false;
++          if (!this.source && kind(doc.file) === "markdown" && (mediaStale || this.markdownLook !== JSON.stringify(appearance()))) this.refreshMarkdown(cx);
++          cx.notify();
+         });
+         return;
        }
        if (this.loading) this.reloadPending = true; else this.load(cx);
      } else this.tree?.refresh(cx);
@@ -294,8 +383,47 @@
    }
  
    watchTargets(files, cx) {
-@@ -562,13 +616,20 @@
-             if (this.closed || this.watchers.get(dir) !== token || !changed.length) return;
+@@ -551,28 +644,55 @@
+       if (this.watchers.has(dir)) continue;
+       const token = { pending: null }; this.watchers.set(dir, token);
+       cx.spawn(async cx => {
++        const windows = window()?.platform === "windows";
++        const pathKey = path => windows ? normalize(path).toLowerCase() : normalize(path);
++        // 关闭或热重载后 cx 失效会抛错：此时安静结束 watcher，不把异常抛给宿主。
++        const pause = async ms => { try { await cx.sleep(ms); return true; } catch { return false; } };
++        let physicalPath = null, retry = 0;
+         try {
+-          // Register first so saves during physical-path resolution remain queued.
+-          token.pending = watchFolder(dir);
+-          const windows = window()?.platform === "windows";
+-          const physicalPath = windows ? Promise.resolve(dir) : exec("pwd", ["-P"], { cwd: dir }).then(result => result.stdout.trim() || dir);
+-          const pathKey = path => windows ? normalize(path).toLowerCase() : normalize(path);
+           while (!this.closed && this.watchers.get(dir) === token) {
+-            const [changed, physical] = await Promise.all([token.pending, physicalPath]);
+-            if (this.closed || this.watchers.get(dir) !== token || !changed.length) return;
++            let changed, physical;
++            try {
++              // Register before waiting (saves during physical-path resolution stay
++              // queued). An empty batch means watchFolder released the watch (reclaimed
++              // or cancelled elsewhere): re-register after a short pause and keep going.
++              // Only a replaced token or closing the view ends the loop.
++              token.pending = watchFolder(dir);
++              if (!physicalPath) physicalPath = windows ? Promise.resolve(dir)
++                : exec("pwd", ["-P"], { cwd: dir }).then(result => result.stdout.trim() || dir).catch(() => dir);
++              [changed, physical] = await Promise.all([token.pending, physicalPath]);
++            } catch (error) {
++              if (this.closed || this.watchers.get(dir) !== token) return;
++              const message = String(error.message || error);
++              if (this.watchErrors.get(dir) !== message) { this.watchErrors.set(dir, message); cx.notify(); }
++              // 拒绝（例如超过 64 个待处理 watch）后退避重试，不永久停掉刷新。
++              if (!await pause(Math.min(30000, 1000 * 2 ** retry++))) return;
++              if (this.closed || this.watchers.get(dir) !== token) return;
++              if (this.watchErrors.delete(dir)) cx.notify();
++              continue;
++            }
++            retry = 0;
++            if (this.closed || this.watchers.get(dir) !== token) return;
++            if (!changed.length) { if (!await pause(1000)) return; continue; }
              if (this.watchErrors.delete(dir)) cx.notify();
              // A directory event can represent an atomic save or a folder rename.
 -            if (changed.some(path => {
@@ -308,19 +436,25 @@
 -                return original === value || canonical === value || canonical.startsWith(value + "/");
 -              });
 -            })) this.reload(cx);
+-            token.pending = watchFolder(dir);
 +                if (original === value || canonical === value || canonical.startsWith(value + "/")) touched.add(file);
 +              }
 +            }
 +            if (touched.size) {
 +              // 内嵌图片变了：丢掉会话缓存，下一次 stage 重新读取。
 +              const suffixes = [...touched].map(file => `\0${file}`);
-+              for (const key of [...this.mediaCache.keys()]) if (suffixes.some(suffix => key.endsWith(suffix))) this.mediaCache.delete(key);
++              let media = false;
++              for (const key of [...this.mediaCache.keys()]) if (suffixes.some(suffix => key.endsWith(suffix))) { this.mediaCache.delete(key); media = true; }
++              if (media) this.mediaStale = true;
 +              this.queueReload(cx);
 +            }
-             token.pending = watchFolder(dir);
            }
-         } catch (error) {
-@@ -589,11 +650,11 @@
+-        } catch (error) {
+-          if (this.watchers.get(dir) === token) { this.watchErrors.set(dir, String(error.message || error)); cx.notify(); }
+         } finally {
+           token.pending?.cancel();
+           if (this.watchers.get(dir) === token) this.watchers.delete(dir);
+@@ -589,11 +709,11 @@
        const link = resolveLink(this.selected.file, href);
        if (link.url) cx.open_url(link.url);
        else if (link.file && link.file !== this.selected.file) {
@@ -334,7 +468,7 @@
          if (this.anchor === link.anchor && !this.source) return;
          this.remember(); this.anchor = link.anchor; this.source = false; this.actionError = null; cx.notify();
        }
-@@ -611,7 +672,7 @@
+@@ -611,7 +731,7 @@
        const previous = this.history.pop();
        const same = this.selected?.file === previous.target.file && this.selected?.on === previous.target.on;
        this.selected = previous.target; this.source = previous.source; this.zoom = previous.zoom; this.page = previous.page; this.total = 0;
@@ -343,7 +477,7 @@
        if (same && this.code) { this.actionError = null; this.setSource(this.source, cx); } else this.load(cx);
      } else if (this.owner.mode === "paired") {
        run("layout.select", { stack: this.owner.stack, child: "files-plus-tree" });
-@@ -731,78 +792,78 @@
+@@ -731,78 +851,78 @@
        .on_key_down((event, cx) => this.keyDown(event, cx))
        .child(h_flex().id("preview-toolbar").h(42).flex_none().px(8).gap(2).items_center().border_b(0.5).border_color(colors.border)
          .when(Boolean(file) && panelFrame, el => el.child(button("preview-back", "←", colors, cx => this.back(cx))))
@@ -451,7 +585,7 @@
      if (this.media) {
        const size = this.mediaSize();
        const x = (this.viewport.width - size.width) / 2 + this.pan.x;
-@@ -830,7 +891,7 @@
+@@ -830,7 +950,7 @@
    }
  
    async close() {

@@ -157,7 +157,8 @@ git 自身的原始输出、分支名、路径、哈希保持原样。汉化后�
   `FilesPanel.async`）。挂在行或单元格视图上的任务会随视图回收而中断，
   可能留下半截文件。
 - Herdr 的 `watchFolder` 在 mod 热重载后可能静默失效，而 `watches` 里仍有
-  记录：不能把它当作唯一刷新来源，要保留定时兜底。
+  记录：不能把它当作唯一刷新来源，要保留定时兜底。watcher 循环遇到空批次
+  （watch 被回收/释放）要重新注册，遇到拒绝要退避重试，不要直接退出。
 - Windows 路径混用 `\` 与 `/`：比较和查表前用 `roots.js` 的 `pathKey()`
   归一，否则同一个目录会有多种写法。
 - 新增或修改 mod 时，目录名必须与 mod 名一致：资源路径写死为
@@ -187,12 +188,14 @@ git 自身的原始输出、分支名、路径、哈希保持原样。汉化后�
   工作区文件事件不重读 `git log`，History 的未提交计数用
   `updateChanges` 原地更新。
 - preview-plus 的 Markdown 在源码模式不 stage；内嵌图片走会话缓存，
-  watch 命中时按后缀失效；解析结果按文本缓存（主题切换不重扫）；
+  watch 命中时按后缀失效并标记 `mediaStale`（内容未变时 reload 直接返回，
+  但仍要重跑 Markdown stage）；解析结果按文本缓存（主题切换不重扫）；
   `imageLimiter` 是模块级的，不要按文档新建。
 - 草稿写入必须去抖（400ms），关闭时同步落盘。
-- 定时器只作 `watchFolder` 失效的兜底（files-plus 10 秒、
-  git-changes 60 秒）；不要删除，也不要在每帧 render 里做清理或
-  宿主查询。
+- 定时器只作 `watchFolder` 失效的兜底（files-plus 10 秒、git-changes 60 秒、
+  preview-plus 本地文本 30 秒且仅在窗口可见激活时、图片/PDF 5 分钟）；
+  不要删除，也不要在每帧 render 里做清理或宿主查询。重复点开同一文件或
+  切回预览标签时要触发一次重读，不能只依赖 watch。
 
 ### 公开仓库注意
 
