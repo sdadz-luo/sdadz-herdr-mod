@@ -187,6 +187,8 @@ export class FilesPanel extends View {
     // 挂在行上的任务会中途取消，可能留下复制了一半的文件。
     this.async = cx;
     this.entries = new Map(); this.folders = new Set(); this.pending = new Map(); this.watches = new Map(); this.marks = {};
+    // context key -> 离开该工作区时已展开的目录集合；切回来时恢复，避免深层目录被收起。
+    this.expandedByContext = new Map();
     this.entryCount = 0; this.limits = new Set(); this.treeVersion = 0; this.rowRev = 0; this.chunks = []; this.gitCache = new Map(); this.prefetched = new Map(); this.lastChangeAt = shared(CHANGED)?.at || 0;
     this.look = appearance();
     this.lookKey = JSON.stringify(this.look);
@@ -429,8 +431,17 @@ export class FilesPanel extends View {
     const loc = this.location(), context = loc.key;
     const changedContext = context !== this.context;
     if (context !== this.context) {
+      // 记住离开的上下文展开过哪些目录；切回同一工作区时原样恢复。
+      if (this.context !== undefined) {
+        this.expandedByContext.delete(this.context);
+        this.expandedByContext.set(this.context, new Set(this.folders));
+        if (this.expandedByContext.size > 32) this.expandedByContext.delete(this.expandedByContext.keys().next().value);
+      }
       this.context = context; this.spaceId = loc.space; this.root = loc.cwd; this.on = loc.on; this.workspace = loc.entry;
-      this.entries = new Map(); this.folders = new Set(loc.entry ? loc.entry.folders.map(f => f.path) : loc.cwd ? [loc.cwd] : []);
+      // 恢复的只是展开结构；entries 仍清空，下面的刷新会重读所有已恢复的目录。
+      const rootPaths = loc.entry ? loc.entry.folders.map(f => f.path) : loc.cwd ? [loc.cwd] : [];
+      const remembered = this.expandedByContext.get(context);
+      this.entries = new Map(); this.folders = new Set(remembered || rootPaths);
       this.pending = new Map(); this.marks = {}; this.rootInfo = null; this.stopWatches(); this.prefetched.clear(); this.show(null); this.error = null; this.loading = null; this.watchError = null;
       this.generation = {}; this.entryCount = 0; this.limits.clear(); this.gitCache.clear(); this.changedPaths = new Set(); this.changeTimer = false; this.gitTimer = null;
       this.lastChangeAt = shared(CHANGED)?.at || 0;
