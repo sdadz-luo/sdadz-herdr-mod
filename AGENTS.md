@@ -8,7 +8,7 @@ mod，所以这里的改动必须复制过去才会生效。面向使用者的�
 
 - `README.md`：公开入口。安装、布局、更新、限制；用户可见行为变化后同步更新。
 - `mods/<name>/README.md`：该 mod 的功能、本地修改、注意事项。
-- `CLAUDE.md`：本文件。仓库流程、已知坑和提交约定，不重复使用说明。
+- `AGENTS.md`：本文件。仓库流程、已知坑和提交约定，不重复使用说明。
 
 ## 两个位置
 
@@ -36,7 +36,7 @@ herdr-mods/
 ├── LICENSE             本仓库原创修改的 MIT 许可
 ├── THIRD_PARTY.md       来源与第三方许可
 ├── README.md            公开使用说明
-└── CLAUDE.md            本文件
+└── AGENTS.md            本文件
 ```
 
 `gpui-kit.d.ts`、`jsconfig.json` 由 Herdr 生成；`.tmp/` 放临时克隆和验证；
