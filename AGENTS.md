@@ -52,6 +52,8 @@ herdr-mods/
 | mod | 上游 | 说明 |
 | --- | --- | --- |
 | machine-stats | `stefanoginella/herdr-powertools` | `packages/machine-stats/mods/machine-stats` |
+| auto-title | `kryptamine/herdr-auto-title` | `mod/mods/auto-title`，服务独立安装 |
+| smart-title | 无 | `mods/smart-title/README.md`，钩子与旧版标题服务互斥 |
 | files-plus | `linziyanleo/herdr-mods` | `mods/files-plus/README.md` |
 | preview-plus | `linziyanleo/herdr-mods` | `mods/preview-plus/README.md` |
 | git-changes | `aBER0724/herdr-git-changes` | `mods/git-changes/README.md` |

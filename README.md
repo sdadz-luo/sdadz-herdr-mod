@@ -15,6 +15,8 @@
 | mod | 作用 | 来源 | 依赖 |
 | --- | --- | --- | --- |
 | [machine-stats](mods/machine-stats/) | 左栏显示本机和已连接机器的资源用量 | Herdr Power Tools | 独立面板 |
+| [auto-title](mods/auto-title/) | 根据会话和进程自动命名标签，保留手动标题 | herdr-auto-title | 同版本桌面服务 |
+| [smart-title](mods/smart-title/) | 每轮结束时用 DeepSeek Flash 更新中文标签 | 本仓库 | Windows、Python、Codex 网关、Stop 钩子 |
 | [files-plus](mods/files-plus/) | 文件树面板：多根工作区、搜索、浏览模式、右键菜单、拖入复制、拖拽移动、拖拽插入 `@`、VS Code 图标 | herdr-mods | 建议搭配 preview-plus |
 | [preview-plus](mods/preview-plus/) | 文件预览与编辑：文本、Markdown（含 Mermaid/大纲）、JSON/CSV、图片、PDF，支持 UTF-8/GBK | herdr-mods | 由 files-plus 传入文件 |
 | [git-changes](mods/git-changes/) | Git 面板：暂存与提交、提交历史图、主区域 diff | herdr-git-changes | 无 |
@@ -89,10 +91,25 @@ herdr-app do layout.switch --name main-plus
 布局文件只存在于 app home 的 `layouts/`，不在本仓库；`examples/` 里只是
 可复制的模板。布局按 mod 名字引用，覆盖 mod 文件后不需要改布局。
 
-### 资源监控
+### 监控和自动标题
 
-在 app home 的 `keys.json` 的 `global` 对象中添加
-`"ctrl-shift-m": "mod.open:machine-stats"`，按 Ctrl+Shift+M 选择监控的机器。
+在 Windows 上，将以下两项合并到 app home 的 `keys.json` 的 `global` 对象中，保留原有绑定。
+
+```json
+{
+  "ctrl-shift-m": "mod.open:machine-stats",
+  "ctrl-alt-t": "mod.open:smart-title"
+}
+```
+
+按 Ctrl+Shift+M 选择监控的机器。两个标题组件均无需布局块，同一时间只启用一个。
+安装脚本只复制 mod。[智能标题](mods/smart-title/README.md) 需单独注册钩子，
+会将近期对话片段发往配置的模型接口。注册时自动设置 Ctrl+Alt+T。
+
+若选择本地规则版，将 Ctrl+Alt+T 绑定到 `mod.open:auto-title`，
+打开弹窗后选择 Install 安装当前用户的登录启动任务。
+服务本地生成标题，每天向 GitHub 检查更新。卸载服务需在删除 mod 前单独运行
+`& "$env:LOCALAPPDATA\herdr-auto-title\bin\herdr-auto-title.exe" desktop uninstall`（PowerShell）。
 
 ## 验证
 
@@ -121,9 +138,9 @@ Herdr 会热重载 mod；个别情况下需要重启应用。
 独立工具 herdr-team 改编自 [herdr-swarm-kit](https://github.com/MomoChenisMe/herdr-swarm-kit) 的共享文档读写与等待机制。
 本地使用 Windows 管道监听、项目隔离、终端身份核验和结构化报告，保留普通标签页。
 
-Machine Stats 沿用上游运行代码。Machine Stats 的布局测试适配本仓库
+Machine Stats 和 Auto Title 沿用上游运行代码。Machine Stats 的布局测试适配本仓库
 的独立面板，可在仓库根目录运行 `node --test mods/machine-stats/*.test.mjs`。
-其余四个 mod 的本地修改集中在：
+Smart Title 为独立开发的会话结束钩子和控制面板。其余四个 mod 的本地修改集中在：
 
 - 整体汉化：只改用户可见字符串，不改键名、参数和存储键。
 - Windows 中文环境：中文路径归一化；`explorer.exe` 的退出码不可靠，
