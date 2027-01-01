@@ -8,6 +8,7 @@ mod，所以这里的改动必须复制过去才会生效。面向使用者的�
 
 - `README.md`：公开入口。安装、布局、更新、限制；用户可见行为变化后同步更新。
 - `mods/<name>/README.md`：该 mod 的功能、本地修改、注意事项。
+- `tools/herdr-team/README.md`：独立命令行工具的安装、回滚与补丁维护。
 - `AGENTS.md`：本文件。仓库流程、已知坑和提交约定，不重复使用说明。
 
 ## 两个位置
@@ -28,6 +29,7 @@ mod，所以这里的改动必须复制过去才会生效。面向使用者的�
 ```text
 herdr-mods/
 ├── mods/<name>/         各 mod 源码，功能与本地修改见其中的 README.md
+├── tools/herdr-team/    双 Agent 协作工具及测试，独立安装
 ├── patches/             本地修改相对上游的补丁
 ├── scripts/mkpatch.py   从上游副本生成本地补丁
 ├── scripts/install.sh   安装到 app home 并逐个 check
@@ -38,6 +40,9 @@ herdr-mods/
 ├── README.md            公开使用说明
 └── AGENTS.md            本文件
 ```
+
+`scripts/install.sh` 只安装 `mods/` 下的内容。修改协作工具后从仓库根目录运行
+`python -B -m unittest discover -s tools/herdr-team`，工具补丁按其 README 中的上游目录生成。
 
 `gpui-kit.d.ts`、`jsconfig.json` 由 Herdr 生成；`.tmp/` 放临时克隆和验证；
 三者都不入库（见 `.gitignore`）。

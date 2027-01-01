@@ -7,6 +7,9 @@
 这是个人备份仓库，不是 Herdr 官方项目，也不保证与未来 Herdr 版本兼容。
 需要未经修改的版本时，请优先使用各 mod 的上游仓库。
 
+另提供独立的 [herdr-team 双 Agent 命令行工具](tools/herdr-team/README.md)，
+让普通 Codex 和 Claude Code 标签页通过 Herdr Core 协作。按需单独安装，无须改布局或配置 MCP。
+
 ## 包含的 mod
 
 | mod | 作用 | 来源 | 依赖 |
@@ -107,6 +110,9 @@ bash scripts/install.sh
 Herdr 会热重载 mod；个别情况下需要重启应用。
 
 ## 与上游的差异
+
+独立工具 herdr-team 改编自 [herdr-swarm-kit](https://github.com/MomoChenisMe/herdr-swarm-kit) 的共享文档读写与等待机制。
+本地使用 Windows 管道监听、项目隔离、终端身份核验和结构化报告，保留普通标签页。
 
 四个 mod 都以上游为基准，本地修改集中在：
 

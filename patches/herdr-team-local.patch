@@ -1,0 +1,606 @@
+--- a/swarm.py
++++ b/swarm.py
+@@ -1,540 +1,83 @@
+-#!/usr/bin/env python3
+-"""swarm: a board for a team of agents from different companies, built on herdr-core (hc).
+-
+-The board is one hc shared document (doc.get / doc.set through `hc connect`).
+-Every write carries the version it read, so two members posting at once never
+-overwrite each other: the late one rereads and retries. Posting a message wakes
+-the members it names with `hc send`, the way @name wakes a worker in a swarm.
+-The lead is the PM (`pm`): it plans, hands out work and signs it off.
+-
+-  swarm init --title "..." [--model M]         the PM starts the board
+-  swarm add NAME --agent claude|codex|agy --role ROLE [--model M] "brief"
+-  swarm post "@engineer the inventory screen is yours"
+-  swarm read [--since N] [--json]
+-  swarm wait [--since N] [--for NAME] [--timeout S]   (--version V: until the board changes at all)
+-  swarm status [--json]
+-  swarm kill NAME
+-
+-Python 3 standard library only. Needs `hc` on PATH and must run where hc
+-reaches the core (inside a Herdr or hc terminal, or with HC_SESSION set).
+-"""
+-import argparse
+-import datetime
++"""改编自 herdr-swarm-kit 的 Core、load、update 和 cmd_wait。许可见 LICENSES。"""
+ import json
+-import os
+-import re
+-import select
+ import subprocess
+-import sys
+ import threading
+ import time
+-from pathlib import Path
+-
+-HERE = Path(__file__).resolve().parent
+-BOARD = os.environ.get("SWARM_BOARD", "swarm-board")
+-LEAD = "pm"  # the member who started the board: plans, hands out work, closes the run
+-RESERVED = {"all", LEAD}
+-NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+-MENTION_RE = re.compile(r"@([a-z][a-z0-9_-]{0,31})")
+ 
+ 
+-class RpcError(Exception):
+-    def __init__(self, err):
+-        super().__init__(err.get("message", "hc error"))
++class RpcError(RuntimeError):
++    def __init__(self, err: dict):
+         self.kind = (err.get("data") or {}).get("kind")
++        super().__init__(f"Herdr Core 请求失败 ({self.kind})")
+ 
+ 
+ class Core:
+-    """One `hc connect` conversation: JSON-RPC 2.0, one line each way."""
++    def __init__(self, name: str):
++        self.name = name
+ 
+-    def __init__(self):
+-        try:
+-            self.p = subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+-                                      stderr=subprocess.PIPE, text=True, bufsize=1)
+-        except FileNotFoundError:
+-            sys.exit("swarm: hc is not on PATH")
+-        self.n = 0
+-        self.call("hello", {})
+-
+-    def call(self, method, params):
+-        self.n += 1
+-        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n")
+-        self.p.stdin.flush()
+-        while True:
+-            line = self.p.stdout.readline()
+-            if not line:
+-                sys.exit("swarm: hc connect closed: " + self.p.stderr.read().strip())
++    def call(self, method: str, params: dict) -> dict:
++        # 单次会话有硬超时，避免 Windows 管道读写无限阻塞。
++        requests = [{"jsonrpc": "2.0", "id": n, "method": m, "params": p}
++                    for n, (m, p) in enumerate([("hello", {}), (method, params)], 1)]
++        proc = subprocess.run(["hc", "connect"], encoding="utf-8",
++                              input="".join(json.dumps(r, ensure_ascii=False) + "\n" for r in requests),
++                              capture_output=True, timeout=8, check=True)
++        for line in proc.stdout.splitlines():
+             msg = json.loads(line)
+-            if msg.get("id") != self.n:
+-                continue  # a notification, not our answer
+             if "error" in msg:
+                 raise RpcError(msg["error"])
+-            return msg["result"]
++            if msg.get("id") == 2:
++                return msg["result"]
++        raise RuntimeError("Core 未返回结果，写入可能已完成，请先查询")
+ 
+-    def close(self):
+-        try:
+-            self.p.stdin.close()
+-            self.p.wait(timeout=5)
+-        except Exception:
+-            self.p.kill()
++    def load(self) -> tuple[dict | None, int]:
++        r = self.call("doc.get", {"name": self.name})
++        return r["value"], r["version"]
+ 
++    def update(self, change):
++        # change 只能改变内存数据。重试版本冲突时不能再次发消息或开终端。
++        for _ in range(20):
++            board, version = self.load()
++            board = {} if board is None else board
++            result = change(board)
++            if len(json.dumps(board, ensure_ascii=False).encode()) > 990000:
++                raise RuntimeError("文档容量不足，保留现有数据，停止写入")
++            try:
++                self.call("doc.set", {"name": self.name, "version": version, "value": board})
++                return result
++            except RpcError as e:
++                if e.kind != "conflict":
++                    raise
++            time.sleep(0.05)
++        raise RuntimeError("文档持续冲突，操作未完成")
+ 
+-def empty_board():
+-    return {"title": "", "members": {}, "posts": []}
++    def wait(self, check, timeout: float) -> dict:
++        # 订阅后再读，定时重读兜底。Windows select 不能监听进程管道。
++        deadline = time.monotonic() + timeout
++        changed = threading.Event()
++        with subprocess.Popen(["hc", "events", "--doc", self.name, "--json"],
++                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
++            def watch():
++                for line in proc.stdout:
++                    changed.set()
++                changed.set()
+ 
+-
+-def load(core):
+-    r = core.call("doc.get", {"name": BOARD})
+-    return (r["value"] or empty_board()), r["version"]
+-
+-
+-def update(core, change):
+-    """Read, change, write with the version read; on a conflict read again."""
+-    for _ in range(20):
+-        board, version = load(core)
+-        result = change(board)
+-        try:
+-            core.call("doc.set", {"name": BOARD, "version": version, "value": board})
+-            return board, result
+-        except RpcError as e:
+-            if e.kind != "conflict":
+-                raise
+-            time.sleep(0.05)
+-    sys.exit("swarm: the board kept changing under us; try again")
+-
+-
+-def now():
+-    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+-
+-
+-def hc(*args, timeout=90):
+-    r = subprocess.run(["hc", *args], capture_output=True, text=True, timeout=timeout)
+-    out = (r.stdout or r.stderr).strip()
+-    try:
+-        return r.returncode, json.loads(out.splitlines()[-1]) if out else {}
+-    except (json.JSONDecodeError, IndexError):
+-        return r.returncode, {"text": out}
+-
+-
+-def me(board, given=None):
+-    """Who is posting: --as, $SWARM_NAME, or the member whose terminal this is."""
+-    if given:
+-        return given
+-    if os.environ.get("SWARM_NAME"):
+-        return os.environ["SWARM_NAME"]
+-    tid = os.environ.get("HC_TERMINAL_ID")
+-    for name, m in board["members"].items():
+-        if tid and m.get("terminal") == tid:
+-            return name
+-    return "boss"  # a person typing in their own shell
+-
+-
+-def recipients(board, text, sender):
+-    # The @names a post starts with are who it is for; "問題直接 @coder 或 @artist" later in the
+-    # text does not wake anyone. A post with no leading @name falls back to every @name in it.
+-    lead = re.match(r"^\s*((?:@[a-z][a-z0-9_-]{0,31}[\s,，、]*)+)", text)
+-    names = set(MENTION_RE.findall(lead.group(1) if lead else text))
+-    live = {n for n, m in board["members"].items() if m.get("state") != "killed"}
+-    if "all" in names:
+-        names |= live
+-    return sorted((names & live) - {sender})
+-
+-
+-def deliver(board, post):
+-    """Wake each named member by typing the post into its terminal."""
+-    results = {}
+-
+-    def one(name):
+-        m = board["members"][name]
+-        if not m.get("terminal"):
+-            results[name] = "no-terminal"  # e.g. a PM started from a plain shell: it reads the board
+-            return
+-        closing = post["done"] and post["from"] == LEAD  # the PM's [done] closes the run
+-        hint = "專案收工了：不用回覆，停下來就好" if closing else f"回覆用 ./swarm/swarm post \"@{post['from']} …\"，看全部用 ./swarm/swarm read"
+-        note = f"[看板 #{post['seq']}] {post['from']} → @{name}：{post['text']}\n（{hint}）"
+-        code, out = hc("send", m["terminal"], note)
+-        if code == 0:
+-            results[name] = "queued" if out.get("status") == "working" and m.get("agent") == "agy" else "sent"
+-        else:
+-            msg = out.get("error", {}).get("message") if isinstance(out.get("error"), dict) else out.get("text", "")
+-            results[name] = "blocked" if "blocked" in (msg or "") else "failed"
+-
+-    threads = [threading.Thread(target=one, args=(n,)) for n in post["to"]]
+-    for t in threads:
+-        t.start()
+-    for t in threads:
+-        t.join()
+-    return results
+-
+-
+-def do_post(core, text, sender=None, wake=True):
+-    def change(board):
+-        who = me(board, sender)
+-        seq = (board["posts"][-1]["seq"] + 1) if board["posts"] else 1
+-        post = {"seq": seq, "from": who, "to": recipients(board, text, who), "text": text, "at": now(),
+-                "done": bool(re.match(r"^(@[a-z0-9_-]+\s*)*\[done\]", text.strip(), re.I))}
+-        board["posts"].append(post)
+-        return post
+-
+-    board, post = update(core, change)
+-    if wake and post["to"]:
+-        res = deliver(board, post)
+-
+-        def mark(b):
+-            for p in b["posts"]:
+-                if p["seq"] == post["seq"]:
+-                    p["delivery"] = res
+-        update(core, mark)
+-        post["delivery"] = res
+-    return post
+-
+-
+-def fmt(p):
+-    to = " ".join("@" + n for n in p.get("to", [])) or "（大家）"
+-    tag = " ✅" if p.get("done") else ""
+-    d = p.get("delivery") or {}
+-    bad = [f"{n}:{s}" for n, s in d.items() if s not in ("sent", "argv")]
+-    warn = f"  ⚠ {' '.join(bad)}" if bad else ""
+-    return f"#{p['seq']} {p['at'][11:16]} {p['from']} → {to}{tag}{warn}\n    {p['text']}"
+-
+-
+-AGENTS = {
+-    # Each company's CLI, started the way it works under hc (see README.md). model: that CLI's own name
+-    # for one of its models (add --model), so the PM can give light work to a smaller model.
+-    "claude": lambda prompt, model: ["claude", *(["--model", model] if model else []), prompt],
+-    "codex": lambda prompt, model: ["codex", "--no-daemon", "-s", "workspace-write", *(["-m", model] if model else []),
+-                                    "-c", "sandbox_workspace_write.network_access=true", prompt],
+-    "agy": lambda prompt, model: ["agy", *(["--model", model] if model else []), "-i", prompt],
+-}
+-
+-
+-def cmd_init(a):
+-    core = Core()
+-
+-    def change(board):
+-        if board["members"].get(LEAD) and not a.force:
+-            sys.exit("swarm: this board already has a PM (use --force to start over)")
+-        if a.force:
+-            board.clear()
+-            board.update(empty_board())
+-        board["title"] = a.title
+-        board["members"][LEAD] = {"agent": a.agent, "role": LEAD, "model": a.model,
+-                                       "terminal": os.environ.get("HC_TERMINAL_ID"), "state": "live", "since": now()}
+-    update(core, change)
+-    print(f"board {BOARD}: {a.title} ({LEAD} = {os.environ.get('HC_TERMINAL_ID') or 'this shell'})")
+-
+-
+-def cmd_add(a):
+-    if not NAME_RE.match(a.name) or a.name in RESERVED:
+-        sys.exit(f"swarm: bad member name {a.name!r} (a-z 0-9 - _, not all or {LEAD})")
+-    core = Core()
+-    board, _ = load(core)
+-    if a.name in board["members"] and board["members"][a.name].get("state") != "killed":
+-        sys.exit(f"swarm: {a.name} is already on the board")
+-    cwd = str(Path(a.cwd or os.getcwd()).resolve())
+-    role_file = HERE / "roles" / f"{a.role}.md"
+-    rules = HERE / "RULES.md"
+-    prompt = (f"你是這個專案團隊的 {a.name}（{a.role}）。先讀 {rules} 和 {role_file}，照著做。"
+-              f"你的任務：{a.brief}")
+-    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, a.model)
+-    labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={a.role}", "--label", f"swarm.agent={a.agent}"]
+-    mine = os.environ.get("HC_TERMINAL_ID")
+-    if mine:  # show the member beside the PM in the Herdr window
+-        code, info = hc("get", mine, "--json")
+-        for k in ("herdr.space",):
+-            v = (info.get("labels") or {}).get(k)
+-            if v:
+-                labels += ["--label", f"{k}={v}"]
+-    code, out = hc("run", "--bg", "--json", "--outlive-parent", "--name", a.name, "--cwd", cwd, *labels, "--", *argv)
+-    if code != 0 or "address" not in out:
+-        sys.exit(f"swarm: hc run failed: {out}")
+-
+-    def change(b):
+-        b["members"][a.name] = {"agent": a.agent, "role": a.role, "model": a.model, "terminal": out["address"],
+-                                "cwd": cwd, "state": "live", "since": now()}
+-    update(core, change)
+-    post = do_post(core, f"@{a.name} {a.brief}", sender=me(board), wake=False)
+-
+-    def mark(b):
+-        for p in b["posts"]:
+-            if p["seq"] == post["seq"]:
+-                p["delivery"] = {a.name: "argv"}
+-    update(core, mark)
+-    print(f"{a.name} = {out['address']} ({a.agent}{' ' + a.model if a.model else ''}, {a.role}); brief is #{post['seq']}")
+-
+-
+-def cmd_post(a):
+-    core = Core()
+-    p = do_post(core, a.text, sender=a.as_)
+-    print(fmt(p))
+-
+-
+-def cmd_read(a):
+-    core = Core()
+-    board, version = load(core)
+-    posts = [p for p in board["posts"] if p["seq"] > a.since]
+-    if a.last:
+-        posts = posts[-a.last:]
+-    if a.json:
+-        print(json.dumps({"version": version, "title": board["title"], "members": board["members"],
+-                          "posts": posts}, ensure_ascii=False))
+-        return
+-    print(f"== {board['title'] or BOARD} ==")
+-    for p in posts:
+-        print(fmt(p))
+-
+-
+-def cmd_wait(a):
+-    """Sleep until a post newer than --since appears (for --for NAME: one naming it).
+-    --version V (the board panel): until the board is no longer version V. A reset, a new member,
+-    a kill and a delivery mark write the board without adding a post."""
+-    core = Core()
+-    deadline = time.time() + a.timeout
+-
+-    def found():
+-        board, version = load(core)
+-        if a.version is not None:
+-            return ([] if version == a.version else [version]), version
+-        hits = [p for p in board["posts"] if p["seq"] > a.since
+-                and (not a.for_ or a.for_ in p.get("to", []) or "all" in MENTION_RE.findall(p["text"]))]
+-        return hits, version
+-
+-    hits, _ = found()
+-    alarm = None
+-    if not hits:
+-        # --any: also wake when a member needs a person (blocked) or its program ends.
+-        args = ["hc", "events", "--doc", BOARD, "--json"] + (["--label", f"swarm={BOARD}"] if a.any else [])
+-        ev = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
+-        try:
+-            while not hits and not alarm and time.time() < deadline:
+-                ready, _, _ = select.select([ev.stdout], [], [], max(0.0, deadline - time.time()))
+-                if not ready:
+-                    break
+-                line = ev.stdout.readline()
+-                if not line:
+-                    break
+-                try:
+-                    params = json.loads(line).get("params") or {}
+-                except json.JSONDecodeError:
+-                    continue
+-                kind = params.get("type")
+-                if kind == "doc":
+-                    hits, _ = found()
+-                elif a.any and kind in ("finished", "lost"):
+-                    alarm = f"{kind}: {json.dumps(params, ensure_ascii=False)[:300]}"
+-                elif a.any and kind == "status" and "blocked" in json.dumps(params):
+-                    alarm = f"blocked: {json.dumps(params, ensure_ascii=False)[:300]}"
+-        finally:
+-            ev.kill()
+-    if a.version is not None:
+-        print(f"version {hits[0]}" if hits else alarm or "no change")
+-    elif a.json:
+-        print(json.dumps({"posts": hits, "alarm": alarm}, ensure_ascii=False))
+-    else:
+-        for p in hits:
+-            print(fmt(p))
+-        if alarm:
+-            print("⚠ " + alarm)
+-    sys.exit(0 if hits or alarm else 1)
+-
+-
+-def cmd_reset(a):
+-    """Delete the board (a fresh start before a run). Members' terminals are not touched."""
+-    core = Core()
+-    _, version = load(core)
+-    core.call("doc.set", {"name": BOARD, "version": version, "value": None})
+-    print(f"board {BOARD} cleared")
+-
+-
+-ESC = "\x1b["
+-RGB = {"claude": (217, 119, 87), "codex": (16, 163, 127), "agy": (66, 133, 244)}
+-MARK = {"claude": "🔥", "codex": "🌿", "agy": "💧"}
+-STATE_ZH = {"working": "工作中", "blocked": "等你處理", "done": "完成", "idle": "待命", "killed": "離開",
+-            "gone": "不在", "live": "在線"}
+-STATE_RGB = {"working": (230, 170, 40), "blocked": (225, 70, 70), "done": (70, 180, 90), "idle": (140, 140, 140)}
+-
+-
+-def wrap(text, width):
+-    """Split by display width: CJK and other wide characters take two columns."""
+-    import unicodedata
+-    out, line, used = [], "", 0
+-    for ch in text.replace("\n", " "):
+-        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+-        if used + w > width:
+-            out.append(line)
+-            line, used = "", 0
+-        line += ch
+-        used += w
+-    if line:
+-        out.append(line)
+-    return out
+-
+-
+-def color(rgb, text, bold=False):
+-    return f"{ESC}{'1;' if bold else ''}38;2;{rgb[0]};{rgb[1]};{rgb[2]}m{text}{ESC}0m"
+-
+-
+-def cmd_watch(a):
+-    """The board, live, in this terminal: redraws whenever the board or a member changes."""
+-    core = Core()
+-    sys.stdout.write(f"{ESC}?1049h{ESC}?25l")  # alternate screen, hide cursor
+-
+-    def draw():
+-        board, _ = load(core)
+-        code, ls = hc("ls", "--json")
+-        live = {t["address"]: t for t in (ls.get("terminals") or [])} if isinstance(ls, dict) else {}
+-        cols, rows = os.get_terminal_size()
+-        out = [color((150, 150, 150), "SWARM 看板  ", True) + color((235, 235, 235), board.get("title") or "（還沒開團）", True), ""]
+-        chips = []
+-        for name, m in board["members"].items():
+-            t = live.get(m.get("terminal")) if m.get("terminal") else None
+-            st = "killed" if m.get("state") == "killed" else (t.get("status") or t.get("state")) if t else ("gone" if m.get("terminal") else "live")
+-            if st == "live" and t and not t.get("turn") and "rust this folder" in subprocess.run(
+-                    ["hc", "read", m["terminal"]], capture_output=True, text=True, timeout=30).stdout:
+-                st = "blocked"  # Codex's trust screen reports no status
+-            dot = color(STATE_RGB.get(st, (120, 120, 120)), "●")
+-            chips.append(f"{dot} {MARK.get(m.get('agent'), '')}{color(RGB.get(m.get('agent'), (220, 220, 220)), name, True)} "
+-                         f"{color((140, 140, 140), STATE_ZH.get(st, st))}")
+-        out.append("   ".join(chips))
+-        out.append(color((80, 80, 80), "─" * cols))
+-        lines = []
+-        for p in board["posts"]:
+-            who = board["members"].get(p["from"], {})
+-            head = (color((120, 120, 120), f"#{p['seq']:<3} {p['at'][11:16]} ")
+-                    + color(RGB.get(who.get("agent"), (200, 200, 200)), p["from"], True)
+-                    + color((120, 120, 120), " → " + (" ".join("@" + n for n in p.get("to", [])) or "大家")))
+-            if p.get("done"):
+-                head += "  " + color((70, 180, 90), "✔ 完成", True)
+-            bad = [f"{n}:{s}" for n, s in (p.get("delivery") or {}).items() if s in ("queued", "blocked", "failed")]
+-            if bad:
+-                head += "  " + color((225, 70, 70), " ".join(bad))
+-            lines.append(head)
+-            body = wrap(re.sub(r"^(@[a-z0-9_-]+\s*)+", "", p["text"]).strip(), max(20, cols - 6))
+-            if len(body) > 3:  # a long spec would push everything else off screen
+-                body = body[:3] + [color((120, 120, 120), f"…（還有 {len(body) - 3} 行，swarm read 看全文）")]
+-            lines += ["     " + seg for seg in body]
+-            lines.append("")
+-        room = max(1, rows - len(out) - 1)
+-        out += lines[-room:]  # newest at the bottom, like a chat
+-        sys.stdout.write(f"{ESC}H{ESC}2J" + "\n".join(out))
+-        sys.stdout.flush()
+-
+-    try:
+-        while True:
+-            draw()
+-            ev = subprocess.Popen(["hc", "events", "--doc", BOARD, "--label", f"swarm={BOARD}", "--json"],
+-                                  stdout=subprocess.PIPE, text=True)
++            thread = threading.Thread(target=watch, daemon=True)
++            thread.start()
+             try:
+-                deadline = time.time() + 15
+-                ev.stdout.readline()  # the snapshot
+-                while time.time() < deadline:
+-                    ready, _, _ = select.select([ev.stdout], [], [], max(0.0, deadline - time.time()))
+-                    if not ready:
+-                        break
+-                    if '"method":"event"' in ev.stdout.readline().replace(" ", ""):
+-                        time.sleep(0.2)  # let a burst settle
+-                        break
++                while True:
++                    changed.clear()
++                    result = check()
++                    if result is not None:
++                        return result
++                    left = deadline - time.monotonic()
++                    if left <= 0:
++                        return {"event": "timeout"}
++                    if proc.poll() is not None:
++                        raise RuntimeError("事件订阅中断，可再次 wait")
++                    changed.wait(min(left, 3))
+             finally:
+-                ev.kill()
+-    except KeyboardInterrupt:
+-        pass
+-    finally:
+-        sys.stdout.write(f"{ESC}?25h{ESC}?1049l")
+-        sys.stdout.flush()
+-
+-
+-def cmd_status(a):
+-    core = Core()
+-    board, _ = load(core)
+-    rows = []
+-    for name, m in board["members"].items():
+-        state, turn = m.get("state"), None
+-        if m.get("terminal") and m.get("state") != "killed":
+-            code, info = hc("get", m["terminal"], "--json")
+-            st = info.get("status") or {}
+-            state = st.get("state") if isinstance(st, dict) and st.get("state") else info.get("state", "gone")
+-            if isinstance(st, dict) and st.get("kind"):
+-                state += f" ({st.get('kind')}: {st.get('msg', '')})"
+-            turn = info.get("turn")
+-            if state == "live" and not turn:
+-                # Codex's trust screen reports no status: look at the screen itself.
+-                screen = subprocess.run(["hc", "read", m["terminal"]], capture_output=True, text=True, timeout=30).stdout
+-                if "Trust this folder" in screen or "trust this folder" in screen:
+-                    state = "blocked (trust prompt on screen, not reported)"
+-        rows.append({"name": name, "agent": m.get("agent"), "role": m.get("role"),
+-                     "terminal": m.get("terminal"), "state": state, "turn": turn})
+-    if a.json:
+-        print(json.dumps({"title": board["title"], "members": rows}, ensure_ascii=False))
+-        return
+-    print(f"== {board['title'] or BOARD} ==")
+-    for r in rows:
+-        print(f"{r['name']:<10} {r['agent'] or '':<7} {r['role'] or '':<9} {r['terminal'] or '-':<6} {r['state']}")
+-
+-
+-def cmd_kill(a):
+-    core = Core()
+-    board, _ = load(core)
+-    m = board["members"].get(a.name)
+-    if not m:
+-        sys.exit(f"swarm: no member {a.name}")
+-    if m.get("terminal"):
+-        hc("kill", m["terminal"])
+-        hc("rm", m["terminal"])
+-
+-    def change(b):
+-        b["members"][a.name]["state"] = "killed"
+-    update(core, change)
+-    print(f"{a.name} killed")
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser(prog="swarm", description=__doc__.split("\n\n")[0])
+-    sub = ap.add_subparsers(dest="cmd", required=True)
+-    s = sub.add_parser("init")
+-    s.add_argument("--title", required=True)
+-    s.add_argument("--agent", default="claude")
+-    s.add_argument("--model", help="the PM's own model, shown on the panel")
+-    s.add_argument("--force", action="store_true")
+-    s.set_defaults(fn=cmd_init)
+-    s = sub.add_parser("add")
+-    s.add_argument("name")
+-    s.add_argument("brief")
+-    s.add_argument("--agent", choices=sorted(AGENTS), required=True)
+-    s.add_argument("--role", required=True)
+-    s.add_argument("--model", help="that CLI's name for the model, e.g. claude: opus, sonnet, haiku")
+-    s.add_argument("--cwd")
+-    s.add_argument("--cmd", help=argparse.SUPPRESS)  # tests: a stand-in program
+-    s.set_defaults(fn=cmd_add)
+-    s = sub.add_parser("post")
+-    s.add_argument("text")
+-    s.add_argument("--as", dest="as_")
+-    s.set_defaults(fn=cmd_post)
+-    s = sub.add_parser("read")
+-    s.add_argument("--since", type=int, default=0)
+-    s.add_argument("--last", type=int)
+-    s.add_argument("--json", action="store_true")
+-    s.set_defaults(fn=cmd_read)
+-    s = sub.add_parser("wait")
+-    s.add_argument("--since", type=int, default=0)
+-    s.add_argument("--for", dest="for_")
+-    s.add_argument("--version", type=int, help="wake on any write: return once the board is not this version")
+-    s.add_argument("--timeout", type=float, default=600)
+-    s.add_argument("--any", action="store_true", help="also wake when a member is blocked or ends")
+-    s.add_argument("--json", action="store_true")
+-    s.set_defaults(fn=cmd_wait)
+-    s = sub.add_parser("watch")
+-    s.set_defaults(fn=cmd_watch)
+-    s = sub.add_parser("reset")
+-    s.set_defaults(fn=cmd_reset)
+-    s = sub.add_parser("status")
+-    s.add_argument("--json", action="store_true")
+-    s.set_defaults(fn=cmd_status)
+-    s = sub.add_parser("kill")
+-    s.add_argument("name")
+-    s.set_defaults(fn=cmd_kill)
+-    a = ap.parse_args()
+-    a.fn(a)
+-
+-
+-if __name__ == "__main__":
+-    main()
++                if proc.poll() is None:
++                    proc.kill()
++                proc.wait(timeout=3)
++                thread.join(timeout=2)
