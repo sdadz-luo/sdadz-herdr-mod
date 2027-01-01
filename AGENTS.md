@@ -51,6 +51,7 @@ herdr-mods/
 
 | mod | 上游 | 说明 |
 | --- | --- | --- |
+| machine-stats | `stefanoginella/herdr-powertools` | `packages/machine-stats/mods/machine-stats` |
 | files-plus | `linziyanleo/herdr-mods` | `mods/files-plus/README.md` |
 | preview-plus | `linziyanleo/herdr-mods` | `mods/preview-plus/README.md` |
 | git-changes | `aBER0724/herdr-git-changes` | `mods/git-changes/README.md` |

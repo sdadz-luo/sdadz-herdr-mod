@@ -22,6 +22,16 @@
           "window_drag": true
         },
         {
+          "id": "machine-stats",
+          "type": "block",
+          "content": {
+            "mod": "machine-stats"
+          },
+          "size": {
+            "px": 68
+          }
+        },
+        {
           "id": "sidebar-lists",
           "type": "column",
           "children": [

@@ -14,6 +14,7 @@
 
 | mod | 作用 | 来源 | 依赖 |
 | --- | --- | --- | --- |
+| [machine-stats](mods/machine-stats/) | 左栏显示本机和已连接机器的资源用量 | Herdr Power Tools | 独立面板 |
 | [files-plus](mods/files-plus/) | 文件树面板：多根工作区、搜索、浏览模式、右键菜单、拖入复制、拖拽移动、拖拽插入 `@`、VS Code 图标 | herdr-mods | 建议搭配 preview-plus |
 | [preview-plus](mods/preview-plus/) | 文件预览与编辑：文本、Markdown（含 Mermaid/大纲）、JSON/CSV、图片、PDF，支持 UTF-8/GBK | herdr-mods | 由 files-plus 传入文件 |
 | [git-changes](mods/git-changes/) | Git 面板：暂存与提交、提交历史图、主区域 diff | herdr-git-changes | 无 |
@@ -23,7 +24,7 @@
 
 ## 环境要求
 
-- Herdr 0.1.20（本仓库当前验证的版本）。用 `herdr-app --version` 查看。
+- Herdr 0.1.21（本仓库当前验证的版本）。用 `herdr-app --version` 查看。
 - app home：`~/.config/herdr-app`，可用 `HERDR_APP_HOME` 覆盖。
 - 可选 `node`：files-plus 用它批量预读目录；没有时自动回退 PowerShell。
 - 可选 Python 3：preview-plus 用它读 GBK/GB18030 和图片；只用标准库。
@@ -56,7 +57,7 @@ cp -a mods/files-plus/. ~/.config/herdr-app/mods/files-plus/
 herdr-app check ~/.config/herdr-app/mods/files-plus
 ```
 
-- **目录名必须保持 `files-plus`、`preview-plus`、`git-changes`、`tabs-graph`**：
+- **保留各 mod 的原目录名**：
   mod 内部用 `mods/<名字>/...` 引用自己的资源。要改名请用
   `herdr-app do mod.clone --name files-plus --as my-files`，它会改写资源路径。
 - Windows PowerShell 没有 `cp -a`，用 Git Bash，或改用
@@ -73,12 +74,13 @@ cp examples/main-plus.json ~/.config/herdr-app/layouts/main-plus.json
 herdr-app do layout.switch --name main-plus
 ```
 
-示例布局假设四个 mod 都已安装，并使用了 Herdr 内置的 `workspace-chrome`、
+示例布局需要下表中的五个 mod，并使用了 Herdr 内置的 `workspace-chrome`、
 `spaces`、`agents`、`pane`、`workspace-status`。如果只想改自己的布局，
 在要显示面板的位置把 `content.mod` 指向对应 mod：
 
 | 位置 | `content.mod` |
 | --- | --- |
+| 左栏顶部（独立可滚动面板） | `machine-stats` |
 | 标签栏 | `tabs-graph` |
 | 右侧文件面板（stack） | `files-plus`，props 加 `"previewStack": "<stack id>"` |
 | 同 stack 的预览页 | `preview-plus`，props 同上 |
@@ -86,6 +88,11 @@ herdr-app do layout.switch --name main-plus
 
 布局文件只存在于 app home 的 `layouts/`，不在本仓库；`examples/` 里只是
 可复制的模板。布局按 mod 名字引用，覆盖 mod 文件后不需要改布局。
+
+### 资源监控
+
+在 app home 的 `keys.json` 的 `global` 对象中添加
+`"ctrl-shift-m": "mod.open:machine-stats"`，按 Ctrl+Shift+M 选择监控的机器。
 
 ## 验证
 
@@ -114,7 +121,9 @@ Herdr 会热重载 mod；个别情况下需要重启应用。
 独立工具 herdr-team 改编自 [herdr-swarm-kit](https://github.com/MomoChenisMe/herdr-swarm-kit) 的共享文档读写与等待机制。
 本地使用 Windows 管道监听、项目隔离、终端身份核验和结构化报告，保留普通标签页。
 
-四个 mod 都以上游为基准，本地修改集中在：
+Machine Stats 沿用上游运行代码。Machine Stats 的布局测试适配本仓库
+的独立面板，可在仓库根目录运行 `node --test mods/machine-stats/*.test.mjs`。
+其余四个 mod 的本地修改集中在：
 
 - 整体汉化：只改用户可见字符串，不改键名、参数和存储键。
 - Windows 中文环境：中文路径归一化；`explorer.exe` 的退出码不可靠，

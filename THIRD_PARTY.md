@@ -5,6 +5,7 @@
 
 | 组件 | 来源 | 许可 | 涉及范围 |
 | --- | --- | --- | --- |
+| Machine Stats | [Herdr Power Tools](https://github.com/stefanoginella/herdr-powertools/tree/fd3d86615fce5d5b498021b0bc32d5cb61d1378a/packages/machine-stats) | [Apache-2.0](LICENSES/herdr-powertools-Apache-2.0.txt) · [NOTICE](LICENSES/herdr-powertools-NOTICE.txt) | mods/machine-stats |
 | herdr-swarm-kit | [MomoChenisMe/herdr-swarm-kit](https://github.com/MomoChenisMe/herdr-swarm-kit/blob/19492fa2e1637ff782793ce1f45b3ae29d30de80/swarm/swarm) | [MIT](LICENSES/herdr-swarm-kit-MIT.txt) | tools/herdr-team/core/swarm.py 的共享文档与事件等待逻辑 |
 | Herdr 内置 mod | [herdrdev/herdr-app](https://github.com/herdrdev/herdr-app) | [Apache-2.0](LICENSES/Apache-2.0.txt) | files-plus 基于 Files 0.1.9；preview-plus 的目录枚举与浏览基于内置 Files 0.1.11；tabs-graph 基于 Herdr 0.1.18 内置 Tabs（含 win-*.svg 窗口按钮图标）；git-changes 的 panel.js、diff.js、git.js 部分代码基于 Changes 0.1.11 |
 | beautiful-mermaid | [lukilabs/beautiful-mermaid](https://github.com/lukilabs/beautiful-mermaid) 1.1.3 | [MIT](LICENSES/beautiful-mermaid-MIT.txt) | preview-plus 的 `mermaid.bundle.js`（未修改的库源码） |
